@@ -66,6 +66,16 @@ def valid_site_url() -> str | None:
     return u if u.startswith(("http://", "https://")) else None
 
 
+def extract_any_web_url(text: str) -> str | None:
+    m = re.search(r"(https?://[^\s]+)", text or "")
+    if not m:
+        return None
+    u = m.group(1)
+    if "t.me/" in u.lower():
+        return None
+    return u
+
+
 def step_kb(lang: str, back_cb: str, retry_cb: str | None = None) -> InlineKeyboardMarkup:
     rows = []
     top = []
@@ -219,7 +229,7 @@ def build_pro_menu(user: dict) -> tuple[str, InlineKeyboardMarkup]:
 
 # ================= ANIMATED MULTI-ENGINE DOWNLOADER =================
 
-async def send_quality_picker(bot, uid: int, url: str):
+async def send_quality_picker(bot, uid: int, url: str, msg_obj=None):
     h = eng.url_hash(url)
     loader_msg = await safe_send(
         bot, uid,
@@ -241,7 +251,6 @@ async def send_quality_picker(bot, uid: int, url: str):
         eng.FORMAT_STORE.pop(next(iter(eng.FORMAT_STORE)))
 
     fb = info.get("fallback")
-    # If direct image pin / Insta photo post
     if fb and fb.get("image_url") and not fb.get("video_url"):
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("🖼️ Download HD Photo", callback_data=f"dl:do:{h}:photo")],
@@ -273,12 +282,10 @@ async def send_quality_picker(bot, uid: int, url: str):
 
 
 async def _deliver_fallback_media(bot, chat_id: int, status_mid: int, url: str, title: str, choice: str, fkb, cache_key: str) -> bool:
-    """Delivers via fallback APIs (fxtwitter / tikwm / OG) or downloads via aiohttp stream if needed."""
     fb = await eng.fetch_fallback_direct_media(url)
     if not fb:
         return False
 
-    # Photo Post
     if choice in ("photo", "thumb") and (fb.get("image_url") or fb.get("thumb")):
         img_u = fb.get("image_url") or fb.get("thumb")
         try:
@@ -288,7 +295,6 @@ async def _deliver_fallback_media(bot, chat_id: int, status_mid: int, url: str, 
         except Exception:
             pass
 
-    # Audio from TikTok
     if choice == "mp3" and fb.get("audio_url"):
         try:
             await bot.send_audio(chat_id, fb["audio_url"], title=title[:55], caption=f"🎵 @{BOT_USERNAME}", reply_markup=fkb)
@@ -307,7 +313,6 @@ async def _deliver_fallback_media(bot, chat_id: int, status_mid: int, url: str, 
             await bot.delete_message(chat_id, status_mid)
             return True
         except Exception:
-            # Download via aiohttp directly to buffer (up to 46MB) and upload
             try:
                 async with ClientSession(timeout=ClientTimeout(total=45)) as sess:
                     async with sess.get(v_url) as r:
@@ -322,7 +327,6 @@ async def _deliver_fallback_media(bot, chat_id: int, status_mid: int, url: str, 
                                 return True
             except Exception:
                 pass
-            # If >47MB, offer clean instant direct download button (NO error!)
             await bot.edit_message_text(
                 chat_id=chat_id, message_id=status_mid,
                 text=f"⚡ <b>{html.escape(title[:75])}</b>\n\n📦 High-speed HD stream ready! Tap below to download directly:",
@@ -340,7 +344,6 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
     fkb = step_kb(lang, "hub:dl", "dl:vid")
 
     try:
-        # 1. Instant MongoDB Cache (0.05s!)
         if eng.CACHE_COLL is not None and choice not in ("thumb", "photo"):
             cached = await eng.CACHE_COLL.find_one({"cache_key": cache_key})
             if cached and cached.get("file_id"):
@@ -382,7 +385,6 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
                     eng.record_dl_time(user_id)
                     return
 
-            # Try direct progressive CDN URL first (Zero disk/RAM!)
             direct_url = None
             if choice.isdigit():
                 for ch in info.get("choices", []):
@@ -419,7 +421,6 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
                 except Exception:
                     pass
 
-            # Real-time Animated Progress Callback!
             async def on_dl_progress(pct: float, sz: str, spd: str, eta: str):
                 filled = max(1, min(10, int(pct // 10)))
                 bar = "🟩" * filled + "⬜" * (10 - filled)
@@ -474,7 +475,6 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
                     except Exception:
                         pass
             else:
-                # Smart Zero-Error Multi-Fallback!
                 delivered = await _deliver_fallback_media(bot, chat_id, status_mid, url, title, choice, fkb, cache_key)
                 if delivered:
                     eng.STATS["downloads"] += 1
@@ -482,9 +482,7 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
                     await eng.update_user_field(user_id, {}, inc={"total_dl": 1})
                     return
 
-                # Final clean mirror fallback (ZERO raw errors shown to user!)
                 await notify_owner_error(bot, user_id, f"Downloader ({choice})", f"{url} -> {reason}")
-                mirror_url = f"https://cobalt.tools/"
                 await bot.edit_message_text(
                     chat_id=chat_id, message_id=status_mid,
                     text=(
@@ -494,7 +492,7 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
                     ),
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([
-                        [InlineKeyboardButton("🌐 Open Fast Web Downloader", url=mirror_url)],
+                        [InlineKeyboardButton("🌐 Open Fast Web Downloader", url="https://cobalt.tools/")],
                         [InlineKeyboardButton("🔄 Try Another Link", callback_data="dl:vid"), InlineKeyboardButton(i18n.tr(lang, "back"), callback_data="hub:dl")],
                         [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
                     ]),
@@ -671,7 +669,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit(
                 query.message,
                 f"🎬 <b>MEDIA DOWNLOAD STUDIO</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"▸ <b>Platforms:</b> Instagram, TikTok (No Watermark), Facebook, X, Pinterest, Reddit, Threads, SoundCloud, YouTube\n"
+                f"▸ <b>Platforms:</b> Instagram, TikTok (No Watermark), Facebook, X, Pinterest, Reddit, Threads, SoundCloud, YouTube & 1000+ sites\n"
                 f"▸ <b>Song Search:</b> Search any song by name & download MP3\n"
                 f"▸ <b>Video to MP3 & Direct File Uploader</b>\n"
                 f"▸ <b>Speed Limit:</b> <code>{cd_txt}</code>",
@@ -706,7 +704,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await safe_edit(query.message, "⏳ One download is already in progress. Please wait a moment.", cancel_kb(lang, "hub:dl"), bot=bot, uid=uid)
                 return
 
-            # Check 60s Free / 20s Pro Cooldown!
             pro = eng.is_pro(u, OWNER_ID)
             rem_cd = eng.check_dl_cooldown(uid, pro, OWNER_ID)
             if rem_cd > 0:
@@ -1537,9 +1534,9 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if state and state["action"] in ("dl:vid", "dl:th") and txt:
-        media_url = eng.is_supported_media_url(txt)
+        media_url = eng.is_supported_media_url(txt) or extract_any_web_url(txt)
         if not media_url:
-            await msg.reply_text("❌ Please send a valid link (Instagram, TikTok, X, Facebook, Pinterest, Reddit, YouTube):", reply_markup=cancel_kb(lang, "hub:dl"))
+            await msg.reply_text("❌ Please send a valid video link (starting with https://):", reply_markup=cancel_kb(lang, "hub:dl"))
             return
         act = state["action"]
         PENDING_INPUT.pop(uid, None)
@@ -1798,8 +1795,8 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await wm.delete()
         return
 
-    # --- 9. Direct Link Auto-Detect ---
-    media_url = eng.is_supported_media_url(txt)
+    # --- 9. Direct Link Auto-Detect (Supports 1,000+ Video Platforms!) ---
+    media_url = eng.is_supported_media_url(txt) or extract_any_web_url(txt)
     if media_url:
         await send_quality_picker(context.bot, uid, media_url, msg)
         return
@@ -1812,6 +1809,11 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error(f"Unhandled error: {context.error}", exc_info=context.error)
+    try:
+        if isinstance(update, Update) and update.effective_message:
+            await update.effective_message.reply_text("⚠️ Something went wrong. Please tap /start to continue.")
+    except Exception:
+        pass
 
 
 # ================= GOOGLE SEO WEB PORTAL =================
