@@ -1,3 +1,4 @@
+
 import os
 import re
 import html
@@ -59,7 +60,14 @@ BOT_USERNAME = ""
 BOT_REF = None
 
 
-# ================= CLEAN CHAT & HELPERS =================
+# ================= CLEAN CHAT & SAFE EDIT HELPERS =================
+
+def valid_site_url() -> str | None:
+    u = (eng.SITE_URL or "").strip()
+    if u.startswith("http://") or u.startswith("https://"):
+        return u
+    return None
+
 
 def user_footer_kb(lang: str, retry_cb: str | None = None) -> InlineKeyboardMarkup:
     rows = []
@@ -92,9 +100,60 @@ async def track_and_send(bot, uid: int, text: str, markup=None, delete_user_msg=
         except Exception:
             pass
     await cleanup_old_menu(bot, uid)
-    m = await bot.send_message(uid, text[:4090], parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True)
+    try:
+        m = await bot.send_message(uid, text[:4090], parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True)
+    except BadRequest:
+        plain = re.sub(r"<[^>]+>", "", text)
+        m = await bot.send_message(uid, plain[:4090], reply_markup=markup, disable_web_page_preview=True)
     LAST_MENU_MID[uid] = m.message_id
     return m
+
+
+async def safe_edit(target, text: str, markup=None, bot=None, uid: int | None = None):
+    """
+    Safely edits text messages. If target is a media message (Video/Photo/PDF/Audio)
+    or cannot be edited, cleanly sends a new message instead of failing silently!
+    """
+    chat_id = uid or (target.chat_id if target else None)
+
+    # Media message (no text body) -> cannot edit_message_text, send fresh!
+    if target is None or getattr(target, "text", None) is None:
+        if bot and chat_id:
+            return await track_and_send(bot, chat_id, text, markup)
+        if target:
+            m = await target.reply_text(text[:4090], parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True)
+            if chat_id:
+                LAST_MENU_MID[chat_id] = m.message_id
+            return m
+        return None
+
+    try:
+        m = await target.edit_message_text(
+            text=text[:4090], parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True
+        )
+        if chat_id:
+            LAST_MENU_MID[chat_id] = target.message_id
+        return m
+    except BadRequest as e:
+        err_l = str(e).lower()
+        if "message is not modified" in err_l:
+            return target
+        # Try plain text edit if HTML parse failed
+        if "parse" in err_l or "entities" in err_l:
+            try:
+                plain = re.sub(r"<[^>]+>", "", text)
+                return await target.edit_message_text(text=plain[:4090], reply_markup=markup, disable_web_page_preview=True)
+            except Exception:
+                pass
+        # Fallback: send fresh message if edit failed
+        logger.warning(f"safe_edit fallback send_message ({e})")
+        if bot and chat_id:
+            return await track_and_send(bot, chat_id, text, markup)
+    except Exception as e:
+        logger.error(f"safe_edit unexpected error: {e}")
+        if bot and chat_id:
+            return await track_and_send(bot, chat_id, text, markup)
+    return None
 
 
 async def check_force_sub_fast(bot, user_id: int) -> bool:
@@ -111,20 +170,6 @@ async def check_force_sub_fast(bot, user_id: int) -> bool:
         return False
     except Exception:
         return True
-
-
-async def safe_edit(target, text: str, markup=None):
-    try:
-        await target.edit_message_text(
-            text=text[:4090], parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True
-        )
-    except BadRequest as e:
-        if "message is not modified" not in str(e).lower():
-            plain = re.sub(r"<[^>]+>", "", text)
-            try:
-                await target.edit_message_text(text=plain[:4090], reply_markup=markup, disable_web_page_preview=True)
-            except Exception:
-                pass
 
 
 async def notify_owner_error(bot, uid: int, feature: str, tech_err: str):
@@ -161,6 +206,8 @@ def build_hub_menu(user: dict) -> tuple[str, InlineKeyboardMarkup]:
     pro = eng.is_pro(user, OWNER_ID)
     cred = "♾️ Unlimited (VIP)" if pro else f"⚡ {user.get('credits', 0)} Credits"
     lang_badge = i18n.LANGUAGES.get(lang, "🇮🇳 Hinglish")
+    site_u = valid_site_url()
+    seo_btn = InlineKeyboardButton(i18n.tr(lang, "btn_seo"), url=site_u) if site_u else InlineKeyboardButton(i18n.tr(lang, "btn_seo"), callback_data="hub:seo_info")
 
     text = (
         f"{i18n.tr(lang, 'welcome_title')}\n"
@@ -174,7 +221,7 @@ def build_hub_menu(user: dict) -> tuple[str, InlineKeyboardMarkup]:
     kb = [
         [InlineKeyboardButton(i18n.tr(lang, "btn_dl"), callback_data="hub:dl"), InlineKeyboardButton(i18n.tr(lang, "btn_ai"), callback_data="hub:ai")],
         [InlineKeyboardButton(i18n.tr(lang, "btn_car"), callback_data="hub:car"), InlineKeyboardButton(i18n.tr(lang, "btn_cr"), callback_data="hub:cr")],
-        [InlineKeyboardButton(i18n.tr(lang, "btn_fl"), callback_data="hub:fl"), InlineKeyboardButton(i18n.tr(lang, "btn_seo"), url=eng.SITE_URL)],
+        [InlineKeyboardButton(i18n.tr(lang, "btn_fl"), callback_data="hub:fl"), seo_btn],
         [InlineKeyboardButton(i18n.tr(lang, "btn_pro"), callback_data="hub:pro"), InlineKeyboardButton(i18n.tr(lang, "btn_ref"), callback_data="hub:ref")],
         [InlineKeyboardButton(i18n.tr(lang, "btn_prof"), callback_data="hub:prof"), InlineKeyboardButton(i18n.tr(lang, "btn_lang"), callback_data="hub:lang"), InlineKeyboardButton(i18n.tr(lang, "btn_sup"), callback_data="sup:ask")],
     ]
@@ -216,7 +263,7 @@ async def send_quality_picker(bot, uid: int, url: str, user_msg=None):
             [InlineKeyboardButton("🏠 Main Menu", callback_data="hub:main")],
         ])
         note = "\n⚠️ <i>YouTube ne verification manga hai (Owner Cookies lagane par chalega; Insta/FB/X/SoundCloud ready hain).</i>" if err == "YT_BOT_CHECK" else ""
-        await safe_edit(loader_msg, f"🎬 <b>Video Link Ready!</b> Format chunein:{note}", kb)
+        await safe_edit(loader_msg, f"🎬 <b>Video Link Ready!</b> Format chunein:{note}", kb, bot=bot, uid=uid)
         return
 
     eng.FORMAT_STORE[h] = info
@@ -242,7 +289,7 @@ async def send_quality_picker(bot, uid: int, url: str, user_msg=None):
     kb_rows.append([InlineKeyboardButton("🏠 Main Menu", callback_data="hub:main")])
 
     dur_s = f"⏱️ {int(info['dur'])//60}:{int(info['dur'])%60:02d}" if info["dur"] else ""
-    await safe_edit(loader_msg, f"🎬 <b>{html.escape(info['title'][:85])}</b>\n{dur_s}\n\n👇 <b>Quality Chunein:</b>", InlineKeyboardMarkup(kb_rows))
+    await safe_edit(loader_msg, f"🎬 <b>{html.escape(info['title'][:85])}</b>\n{dur_s}\n\n👇 <b>Quality Chunein:</b>", InlineKeyboardMarkup(kb_rows), bot=bot, uid=uid)
 
 
 async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choice: str, user_id: int, lang: str):
@@ -440,12 +487,14 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.from_user:
         return
+
     uid = query.from_user.id
-    data = query.data
+    data = query.data or ""
     u = eng.get_cached_user(uid, query.from_user.first_name or "")
     lang = u.get("lang") or "hinglish"
+    bot = context.bot
 
-    if query.message:
+    if query.message and getattr(query.message, "text", None):
         LAST_MENU_MID[uid] = query.message.message_id
 
     instant_ack_skip = data.startswith("qz:ans:") or data == "fsub:check"
@@ -455,615 +504,644 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-    if data.startswith(("hub:", "lang:", "esc:menu", "esc:list")) or data in ("ai:pdf", "fl:merge_go"):
-        if data != "hub:main":
-            PENDING_INPUT.pop(uid, None)
+    try:
+        if data.startswith(("hub:", "lang:", "esc:menu", "esc:list")) or data in ("ai:pdf", "fl:merge_go"):
+            if data != "hub:main":
+                PENDING_INPUT.pop(uid, None)
 
-    if data.startswith("lang:set:"):
-        chosen_lang = data.split(":")[2]
-        await eng.update_user_field(uid, {"lang": chosen_lang})
-        text, mk = build_hub_menu(u)
-        await safe_edit(query.message, text, mk)
-        return
-
-    if data == "hub:lang":
-        txt, mk = build_lang_menu(is_first=False)
-        await safe_edit(query.message, txt, mk)
-        return
-
-    if data == "fsub:check":
-        ok_sub = await check_force_sub_fast(context.bot, uid)
-        try:
-            await query.answer("✅ Verified!" if ok_sub else "❌ Pehle channel join kar lo bhai!", show_alert=not ok_sub)
-        except Exception:
-            pass
-        if ok_sub:
+        if data.startswith("lang:set:"):
+            chosen_lang = data.split(":")[2]
+            await eng.update_user_field(uid, {"lang": chosen_lang})
             text, mk = build_hub_menu(u)
-            await safe_edit(query.message, text, mk)
-        return
-
-    if data == "hub:main":
-        PENDING_INPUT.pop(uid, None)
-        AI_HISTORY.pop(uid, None)
-        QUIZ_STATE.pop(uid, None)
-        MERGE_BUF.pop(uid, None)
-        text, mk = build_hub_menu(u)
-        await safe_edit(query.message, text, mk)
-        return
-
-    if data == "hub:prof":
-        pro = eng.is_pro(u, OWNER_ID)
-        exp = time.strftime("%d-%b-%Y", time.localtime(u.get("pro_until", 0))) if pro and uid != OWNER_ID else ("Owner" if uid == OWNER_ID else "Free")
-        clean_st = "🟢 ON (Old chats auto-delete)" if u.get("clean_chat", True) else "🔴 OFF"
-        await safe_edit(
-            query.message,
-            f"👤 <b>MY PROFILE & PREFERENCES</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• Name: <b>{html.escape(u.get('name') or 'User')}</b> (<code>{uid}</code>)\n"
-            f"• Language: <b>{i18n.LANGUAGES.get(lang, lang)}</b>\n"
-            f"• Plan: <b>{'👑 PRO VIP' if pro else '🆓 Free'}</b> (Expiry: <code>{exp}</code>)\n"
-            f"• Credits: <b>{'♾️ Unlimited' if pro else u.get('credits', 0)}</b>\n"
-            f"• Clean Chat: <b>{clean_st}</b>\n"
-            f"• Downloads: <b>{u.get('total_dl', 0)}</b> | Referrals: <b>{u.get('referrals', 0)}</b>",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"🧹 Clean Chat: {'ON' if u.get('clean_chat', True) else 'OFF'}", callback_data="prof:clean"), InlineKeyboardButton("🌐 Language", callback_data="hub:lang")],
-                [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
-            ]),
-        )
-        return
-
-    if data == "prof:clean":
-        new_val = not u.get("clean_chat", True)
-        await eng.update_user_field(uid, {"clean_chat": new_val})
-        pro = eng.is_pro(u, OWNER_ID)
-        exp = time.strftime("%d-%b-%Y", time.localtime(u.get("pro_until", 0))) if pro and uid != OWNER_ID else ("Owner" if uid == OWNER_ID else "Free")
-        clean_st = "🟢 ON (Old chats auto-delete)" if new_val else "🔴 OFF"
-        await safe_edit(
-            query.message,
-            f"👤 <b>MY PROFILE & PREFERENCES</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• Name: <b>{html.escape(u.get('name') or 'User')}</b> (<code>{uid}</code>)\n"
-            f"• Language: <b>{i18n.LANGUAGES.get(lang, lang)}</b>\n"
-            f"• Plan: <b>{'👑 PRO VIP' if pro else '🆓 Free'}</b> (Expiry: <code>{exp}</code>)\n"
-            f"• Credits: <b>{'♾️ Unlimited' if pro else u.get('credits', 0)}</b>\n"
-            f"• Clean Chat: <b>{clean_st}</b>\n"
-            f"• Downloads: <b>{u.get('total_dl', 0)}</b> | Referrals: <b>{u.get('referrals', 0)}</b>",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"🧹 Clean Chat: {'ON' if new_val else 'OFF'}", callback_data="prof:clean"), InlineKeyboardButton("🌐 Language", callback_data="hub:lang")],
-                [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
-            ]),
-        )
-        return
-
-    # --- Instant Support ---
-    if data == "sup:ask":
-        PENDING_INPUT[uid] = {"action": "sup:send"}
-        await safe_edit(query.message, "🆘 <b>INSTANT HELP & SUPPORT</b>\n\nApna sawal, problem ya screenshot yahan bhejein — seedha Admin ko jayega aur yahin reply aayega:", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:main")]]))
-        return
-
-    if data.startswith("sup:rep:") and uid == OWNER_ID:
-        t_uid = int(data.split(":")[2])
-        PENDING_INPUT[uid] = {"action": "adm:reply_user", "target_uid": t_uid}
-        await safe_edit(query.message, f"💬 User <code>{t_uid}</code> ke liye reply likhein:", InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel", callback_data="hub:adm")]]))
-        return
-
-    # --- Download Studio ---
-    if data == "hub:dl":
-        await safe_edit(
-            query.message,
-            "🎬 <b>ALL-IN-ONE DOWNLOAD STUDIO</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            "• <b>Video/Reel Link:</b> Insta, FB, X, YT, Pinterest, Reddit (Real Quality Buttons!)\n"
-            "• <b>Song Search:</b> Gane ka naam likh kar MP3 download\n"
-            "• <b>Video-to-MP3:</b> Kisi bhi video file se MP3 audio nikalein\n"
-            "• <b>HD Thumbnail & Direct File URL Uploader</b>",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("🎥 Video / Reel Link", callback_data="dl:vid"), InlineKeyboardButton("🎵 Song Search (MP3)", callback_data="dl:sng")],
-                [InlineKeyboardButton("🎧 Video to MP3", callback_data="dl:v2a"), InlineKeyboardButton("🖼️ HD Thumbnail", callback_data="dl:th")],
-                [InlineKeyboardButton("🔗 Direct File URL", callback_data="dl:dir"), InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
-            ]),
-        )
-        return
-
-    if data in ("dl:vid", "dl:sng", "dl:th", "dl:dir", "dl:v2a"):
-        PENDING_INPUT[uid] = {"action": data}
-        prompts = {
-            "dl:vid": "🎥 Video/Reel ka Link paste karein — available qualities dikhaunga:",
-            "dl:sng": "🎵 Gane ka naam likhein (Example: <code>Kesariya Arijit</code>):",
-            "dl:th": "🖼️ YouTube/Insta post ka link bhejein (HD Thumbnail ke liye):",
-            "dl:dir": "🔗 Direct file URL (<code>.mp4/.pdf/.mp3/.zip</code>) bhejein (max 45MB):",
-            "dl:v2a": "🎧 Telegram par koi bhi <b>Video</b> upload/forward karein — main turant uska <b>MP3 Audio</b> nikal dunga:",
-        }
-        await safe_edit(query.message, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:dl")]]))
-        return
-
-    if data.startswith("dl:do:"):
-        _, _, h, choice = data.split(":", 3)
-        url = eng.URL_STORE.get(h)
-        if not url:
-            await safe_edit(query.message, "❌ Link expire ho gaya! Dobara link paste karein.", user_footer_kb(lang, "hub:dl"))
+            await safe_edit(query.message, text, mk, bot=bot, uid=uid)
             return
-        if uid in ACTIVE_USER_JOBS:
-            await safe_edit(query.message, "⏳ Aapka ek download pehle se chal raha hai — uske complete hone ka wait karein.")
+
+        if data == "hub:lang":
+            txt, mk = build_lang_menu(is_first=False)
+            await safe_edit(query.message, txt, mk, bot=bot, uid=uid)
             return
-        ok, rem = await eng.consume_credit(uid, OWNER_ID, 1)
-        if not ok:
-            await safe_edit(query.message, i18n.tr(lang, "no_credits"), user_footer_kb(lang, "hub:pro"))
+
+        if data == "hub:seo_info":
+            await safe_edit(query.message, "🌐 <b>SEO Portal</b>\n\nRender environment me <code>RENDER_EXTERNAL_URL</code> set hone par live web portal open hoga.", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")]]), bot=bot, uid=uid)
             return
-        ACTIVE_USER_JOBS.add(uid)
-        await safe_edit(query.message, f"⚡ <b>Starting Download ({choice})...</b>\n<code>▰▱▱▱▱</code> (Credits left: {rem})")
-        asyncio.create_task(run_video_download(context.bot, uid, query.message.message_id, url, choice, uid, lang))
-        return
 
-    # --- AI Super Studio ---
-    if data == "hub:ai":
-        await safe_edit(
-            query.message,
-            "🤖 <b>AI SUPER STUDIO (ChatGPT + Gemini)</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            "• <b>Continuous AI Chat:</b> Lagatar baatein/sawal karein + 1-Tap PDF!\n"
-            "• <b>Photo Doubt Solver & PDF Summarizer</b>\n"
-            "• <b>Letter/Application PDF, Translator, Viral Hooks & Scam X-Ray</b>",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("💬 Start AI Chat (Continuous)", callback_data="ai:chat")],
-                [InlineKeyboardButton("📸 Photo Doubt Solver", callback_data="ai:doubt"), InlineKeyboardButton("📄 PDF Summarizer", callback_data="ai:pdfsum")],
-                [InlineKeyboardButton("✉️ Letter/App PDF", callback_data="ai:letter"), InlineKeyboardButton("🌐 Pro Translator", callback_data="ai:trans")],
-                [InlineKeyboardButton("✍️ Viral Hooks", callback_data="ai:writer"), InlineKeyboardButton("🛡️ Scam X-Ray", callback_data="ai:scam")],
-                [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
-            ]),
-        )
-        return
-
-    if data == "ai:chat":
-        PENDING_INPUT[uid] = {"action": "ai:chat"}
-        AI_HISTORY[uid] = []
-        await safe_edit(
-            query.message,
-            f"🤖 <b>AI CHAT MODE ON ({i18n.LANGUAGES.get(lang, lang)})</b>\n\n"
-            "Koi bhi <b>Sawal likhein</b>, <b>Photo bhejein</b>, ya <b>PDF bhejein</b> — lagatar ChatGPT/Gemini ki tarah baatein karein!",
-            InlineKeyboardMarkup([[InlineKeyboardButton("🚪 Exit AI Chat", callback_data="hub:main")]]),
-        )
-        return
-
-    if data == "ai:pdf":
-        last = LAST_AI_OUTPUT.get(uid)
-        if not last:
-            await safe_edit(query.message, "❌ Koi recent AI answer nahi mila!", user_footer_kb(lang, "hub:ai"))
-            return
-        pdf_bytes = await asyncio.to_thread(eng._make_clean_text_pdf, last[0], last[1])
-        bio = BytesIO(pdf_bytes); bio.name = "AI_Notes.pdf"
-        await context.bot.send_document(uid, bio, caption="📄 <b>Clean AI Notes PDF!</b>", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "hub:ai"))
-        return
-
-    if data in ("ai:doubt", "ai:pdfsum", "ai:letter", "ai:trans", "ai:writer", "ai:scam"):
-        PENDING_INPUT[uid] = {"action": data}
-        prompts = {
-            "ai:doubt": "📸 Kisi bhi Maths/Science/Coding sawal ki <b>Photo</b> bhejein — step-by-step solve karunga:",
-            "ai:pdfsum": "📄 Apni <b>PDF File</b> upload karein — main clean summary aur key points nikal dunga:",
-            "ai:letter": "✉️ Kis topic par Application / Letter / Notice chahiye? (e.g. <code>2 days sick leave for office/school</code>) — ready PDF banaunga:",
-            "ai:trans": "🌐 Jo text translate karna hai wo bhejein aur language likhein (e.g. <code>Translate to Marathi: Hello how are you</code>):",
-            "ai:writer": "✍️ Video/Post ka topic likhein — Viral Hooks, Caption & Hashtags banaunga:",
-            "ai:scam": "🛡️ Koi bhi shakki link (https://...) bhejein — Fake/Safe X-Ray check karunga:",
-        }
-        await safe_edit(query.message, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:ai")]]))
-        return
-
-    # --- Study, Custom Quiz & Career ---
-    if data == "hub:car":
-        await safe_edit(
-            query.message,
-            "🎓 <b>STUDY, CUSTOM QUIZ & CAREER HUB</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            "• <b>Custom Quiz:</b> Topic, Question Count (5–20) aur Level chuno!\n"
-            "• <b>AI Flashcards, Interview Coach, Govt Schemes & ATS Resume</b>",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("🎯 Custom Quiz Builder", callback_data="car:quiz"), InlineKeyboardButton("🃏 AI Flashcards", callback_data="car:flash")],
-                [InlineKeyboardButton("🏛️ Govt Scheme Finder", callback_data="car:scheme"), InlineKeyboardButton("📄 ATS Resume Fix", callback_data="car:ats")],
-                [InlineKeyboardButton("🗣️ Interview Coach", callback_data="car:int"), InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
-            ]),
-        )
-        return
-
-    if data == "car:quiz":
-        PENDING_INPUT[uid] = {"action": "qz:topic"}
-        await safe_edit(query.message, "🎯 <b>CUSTOM QUIZ (Step 1/3)</b>\n\nTopic likhein (e.g. <code>SSC Maths, Indian Polity, Python</code>):", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:car")]]))
-        return
-
-    if data.startswith("qz:cnt:"):
-        cnt = int(data.split(":")[2])
-        qdata = QUIZ_STATE.get(uid, {})
-        qdata["count"] = cnt
-        QUIZ_STATE[uid] = qdata
-        await safe_edit(
-            query.message,
-            f"🎯 <b>Difficulty Level (Step 3/3)</b>\nTopic: <b>{html.escape(qdata.get('topic', ''))}</b> | Questions: <b>{cnt}</b>",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("🟢 Easy", callback_data="qz:dif:Easy"), InlineKeyboardButton("🟡 Medium", callback_data="qz:dif:Medium"), InlineKeyboardButton("🔴 Hard", callback_data="qz:dif:Hard")],
-                [InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:car")],
-            ]),
-        )
-        return
-
-    if data.startswith("qz:dif:"):
-        diff = data.split(":")[2]
-        qdata = QUIZ_STATE.get(uid, {})
-        topic, cnt = qdata.get("topic", "GK"), qdata.get("count", 5)
-        ok, _ = await eng.consume_credit(uid, OWNER_ID, 1)
-        if not ok:
-            await safe_edit(query.message, i18n.tr(lang, "no_credits"), user_footer_kb(lang, "hub:pro"))
-            return
-        await safe_edit(query.message, f"⚡ <b>Generating {cnt} {diff} Questions...</b>\n<code>▰▰▰▱▱</code>")
-        raw, ok_ai, _ = await eng.ask_ai(
-            f'Create {cnt} {diff}-level MCQs on "{topic}". {i18n.ai_lang_instruction(lang)} '
-            f'Return ONLY valid JSON array: [{{"q":"question","opts":["A","B","C","D"],"ans":0,"exp":"short explanation"}}]'
-        )
-        if not ok_ai:
-            await notify_owner_error(context.bot, uid, "Quiz AI", raw)
-            await safe_edit(query.message, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "car:quiz"))
-            return
-        try:
-            qs = json.loads(re.sub(r"```json|```", "", raw).strip())
-            QUIZ_STATE[uid] = {"topic": topic, "questions": qs, "score": 0, "wrong": []}
-            q0 = qs[0]
-            kb = [[InlineKeyboardButton(f"{chr(65+i)}. {opt[:42]}", callback_data=f"qz:ans:0:{i}:{q0['ans']}")] for i, opt in enumerate(q0["opts"][:4])]
-            kb.append([InlineKeyboardButton("🚪 Quit Quiz", callback_data="hub:car")])
-            await safe_edit(query.message, f"🎯 <b>Q1/{len(qs)} ({diff}):</b>\n\n{html.escape(q0['q'])}", InlineKeyboardMarkup(kb))
-        except Exception as e:
-            await notify_owner_error(context.bot, uid, "Quiz Parse", str(e))
-            await safe_edit(query.message, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "car:quiz"))
-        return
-
-    if data.startswith("qz:ans:"):
-        _, idx_s, chosen_s, corr_s = data.split(":")
-        idx, chosen, corr = int(idx_s), int(chosen_s), int(corr_s)
-        qstate = QUIZ_STATE.get(uid)
-        if not qstate or idx >= len(qstate["questions"]):
+        if data == "fsub:check":
+            ok_sub = await check_force_sub_fast(bot, uid)
             try:
-                await query.answer("Quiz expire ho gaya!", show_alert=True)
+                await query.answer("✅ Verified!" if ok_sub else "❌ Pehle channel join kar lo bhai!", show_alert=not ok_sub)
             except Exception:
                 pass
+            if ok_sub:
+                text, mk = build_hub_menu(u)
+                await safe_edit(query.message, text, mk, bot=bot, uid=uid)
             return
-        qitem = qstate["questions"][idx]
-        if chosen == corr:
-            qstate["score"] += 1
-            try:
-                await query.answer("✅ Sahi Jawab!")
-            except Exception:
-                pass
-        else:
-            qstate["wrong"].append(f"Q{idx+1}: {qitem['q']}\n✅ Sahi: {qitem['opts'][corr]}")
-            try:
-                await query.answer(f"❌ Galat! Sahi: {qitem['opts'][corr]}", show_alert=True)
-            except Exception:
-                pass
 
-        next_idx = idx + 1
-        if next_idx < len(qstate["questions"]):
-            nq = qstate["questions"][next_idx]
-            kb = [[InlineKeyboardButton(f"{chr(65+i)}. {opt[:42]}", callback_data=f"qz:ans:{next_idx}:{i}:{nq['ans']}")] for i, opt in enumerate(nq["opts"][:4])]
-            kb.append([InlineKeyboardButton("🚪 Quit Quiz", callback_data="hub:car")])
-            await safe_edit(query.message, f"🎯 <b>Q{next_idx+1}/{len(qstate['questions'])}:</b>\n\n{html.escape(nq['q'])}\n\n<i>Info: {html.escape(qitem.get('exp', ''))}</i>", InlineKeyboardMarkup(kb))
-        else:
-            tot, sc = len(qstate["questions"]), qstate["score"]
-            wrong_txt = "\n\n".join(qstate["wrong"][:6]) or "🎉 Saare jawab sahi the!"
-            LAST_AI_OUTPUT[uid] = (f"Quiz: {qstate.get('topic', 'Study')}", "\n\n".join(f"Q{i+1}: {x['q']}\nAns: {x['opts'][x['ans']]}" for i, x in enumerate(qstate["questions"])))
+        if data == "hub:main":
+            PENDING_INPUT.pop(uid, None)
+            AI_HISTORY.pop(uid, None)
             QUIZ_STATE.pop(uid, None)
+            MERGE_BUF.pop(uid, None)
+            text, mk = build_hub_menu(u)
+            await safe_edit(query.message, text, mk, bot=bot, uid=uid)
+            return
+
+        if data == "hub:prof":
+            pro = eng.is_pro(u, OWNER_ID)
+            exp = time.strftime("%d-%b-%Y", time.localtime(u.get("pro_until", 0))) if pro and uid != OWNER_ID else ("Owner" if uid == OWNER_ID else "Free")
+            clean_st = "🟢 ON (Old chats auto-delete)" if u.get("clean_chat", True) else "🔴 OFF"
             await safe_edit(
                 query.message,
-                f"🏆 <b>QUIZ COMPLETE!</b>\nScore: <b>{sc} / {tot}</b>\n\n<b>Wrong Answers Review:</b>\n{html.escape(wrong_txt[:1800])}",
-                InlineKeyboardMarkup([[InlineKeyboardButton("📄 Quiz PDF", callback_data="ai:pdf"), InlineKeyboardButton("🔄 New Quiz", callback_data="car:quiz")], [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")]]),
+                f"👤 <b>MY PROFILE & PREFERENCES</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• Name: <b>{html.escape(u.get('name') or 'User')}</b> (<code>{uid}</code>)\n"
+                f"• Language: <b>{i18n.LANGUAGES.get(lang, lang)}</b>\n"
+                f"• Plan: <b>{'👑 PRO VIP' if pro else '🆓 Free'}</b> (Expiry: <code>{exp}</code>)\n"
+                f"• Credits: <b>{'♾️ Unlimited' if pro else u.get('credits', 0)}</b>\n"
+                f"• Clean Chat: <b>{clean_st}</b>\n"
+                f"• Downloads: <b>{u.get('total_dl', 0)}</b> | Referrals: <b>{u.get('referrals', 0)}</b>",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton(f"🧹 Clean Chat: {'ON' if u.get('clean_chat', True) else 'OFF'}", callback_data="prof:clean"), InlineKeyboardButton("🌐 Language", callback_data="hub:lang")],
+                    [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
+                ]),
+                bot=bot, uid=uid,
             )
-        return
-
-    if data in ("car:scheme", "car:ats", "car:flash", "car:int"):
-        PENDING_INPUT[uid] = {"action": data}
-        prompts = {
-            "car:scheme": "🏛️ Apni details likhein (e.g. <code>Age 24, UP, Business ya Student, OBC</code>):",
-            "car:ats": "📄 Apna <b>Resume PDF</b> upload karein (ya text paste karein):",
-            "car:flash": "🃏 Kis chapter/topic ke <b>10 Rapid Revision Flashcards</b> chahiye?",
-            "car:int": "🗣️ Kis job role ke liye Interview Prep chahiye? (e.g. <code>Python Developer Fresher</code>):",
-        }
-        await safe_edit(query.message, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:car")]]))
-        return
-
-    # --- Creator & Ad-Escrow ---
-    if data == "hub:cr":
-        await safe_edit(
-            query.message,
-            "📡 <b>CREATOR SEO & SAFE AD-ESCROW</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            "• Google + Telegram Directory, Bio SEO, Post Formatter aur Safe Ad-Escrow!",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ List Channel (SEO)", callback_data="cr:add"), InlineKeyboardButton("🔍 Find Channels", callback_data="cr:find")],
-                [InlineKeyboardButton("📡 Bio SEO Fixer", callback_data="cr:seo"), InlineKeyboardButton("✨ Viral Post Formatter", callback_data="cr:postfmt")],
-                [InlineKeyboardButton("🤝 Safe Ad-Escrow", callback_data="esc:menu"), InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
-            ]),
-        )
-        return
-
-    if data in ("cr:add", "cr:find", "cr:seo", "cr:postfmt"):
-        PENDING_INPUT[uid] = {"action": data}
-        prompts = {
-            "cr:add": "➕ Public Channel ka <code>@username | Category</code> bhejein (e.g. <code>@MyTech | Tech</code>):",
-            "cr:find": "🔍 Kis topic ke channels dhoondhne hain?",
-            "cr:seo": "📡 Apne Channel ka Topic & Bio bhejein — SEO Title, Bio & Keywords banaunga:",
-            "cr:postfmt": "✨ Apna rough post text bhejein — main usse clean emojis + bold formatting ke saath viral post banaunga:",
-        }
-        await safe_edit(query.message, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:cr")]]))
-        return
-
-    if data == "esc:menu":
-        await safe_edit(
-            query.message,
-            "🤝 <b>SAFE AD-ESCROW SYSTEM</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            "1️⃣ Buyer nayi Deal shuru karega (Seller ID + Channel + ₹ Amount).\n"
-            "2️⃣ Seller Accept karega ➔ Buyer Payment lock karega ➔ Ad post hone par Release!",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ Start New Ad Deal", callback_data="esc:new"), InlineKeyboardButton("📋 My Deals", callback_data="esc:list")],
-                [InlineKeyboardButton("◀️ Back", callback_data="hub:cr")],
-            ]),
-        )
-        return
-
-    if data == "esc:new":
-        PENDING_INPUT[uid] = {"action": "esc:seller"}
-        await safe_edit(query.message, "🤝 <b>NEW AD DEAL (Step 1/3)</b>\n\nSeller ki <b>Numeric User ID</b> bhejein (Seller bot me /start dabakar Profile se ID le sakta hai):", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="esc:menu")]]))
-        return
-
-    if data == "esc:list":
-        if not await eng.ensure_db():
-            await safe_edit(query.message, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "esc:menu"))
             return
-        kb = [[InlineKeyboardButton(f"#{d['deal_id']} | ₹{d['amount']} | {d['status']}", callback_data=f"esc:v:{d['deal_id']}")] async for d in eng.ESCROW_COLL.find({"$or": [{"buyer_id": uid}, {"seller_id": uid}]}).sort("ts", -1).limit(8)]
-        if not kb:
-            kb.append([InlineKeyboardButton("➕ Start New Deal", callback_data="esc:new")])
-        kb.append([InlineKeyboardButton("◀️ Back", callback_data="esc:menu")])
-        await safe_edit(query.message, "📋 <b>AAPKI AD-ESCROW DEALS:</b>", InlineKeyboardMarkup(kb))
-        return
 
-    if data.startswith("esc:v:"):
-        did = data.split(":")[2]
-        d = await eng.ESCROW_COLL.find_one({"deal_id": did}) if eng.ESCROW_COLL is not None else None
-        if not d:
-            await safe_edit(query.message, "❌ Deal nahi mili!", user_footer_kb(lang, "esc:list"))
+        if data == "prof:clean":
+            new_val = not u.get("clean_chat", True)
+            await eng.update_user_field(uid, {"clean_chat": new_val})
+            pro = eng.is_pro(u, OWNER_ID)
+            exp = time.strftime("%d-%b-%Y", time.localtime(u.get("pro_until", 0))) if pro and uid != OWNER_ID else ("Owner" if uid == OWNER_ID else "Free")
+            clean_st = "🟢 ON (Old chats auto-delete)" if new_val else "🔴 OFF"
+            await safe_edit(
+                query.message,
+                f"👤 <b>MY PROFILE & PREFERENCES</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• Name: <b>{html.escape(u.get('name') or 'User')}</b> (<code>{uid}</code>)\n"
+                f"• Language: <b>{i18n.LANGUAGES.get(lang, lang)}</b>\n"
+                f"• Plan: <b>{'👑 PRO VIP' if pro else '🆓 Free'}</b> (Expiry: <code>{exp}</code>)\n"
+                f"• Credits: <b>{'♾️ Unlimited' if pro else u.get('credits', 0)}</b>\n"
+                f"• Clean Chat: <b>{clean_st}</b>\n"
+                f"• Downloads: <b>{u.get('total_dl', 0)}</b> | Referrals: <b>{u.get('referrals', 0)}</b>",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton(f"🧹 Clean Chat: {'ON' if new_val else 'OFF'}", callback_data="prof:clean"), InlineKeyboardButton("🌐 Language", callback_data="hub:lang")],
+                    [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
+                ]),
+                bot=bot, uid=uid,
+            )
             return
-        kb = []
-        if d["status"] == "PENDING_SELLER" and uid == d["seller_id"]:
-            kb.append([InlineKeyboardButton("✅ Accept Deal", callback_data=f"esc:acc:{did}"), InlineKeyboardButton("❌ Decline", callback_data=f"esc:dec:{did}")])
-        elif d["status"] == "ACCEPTED" and uid == d["buyer_id"]:
-            kb.append([InlineKeyboardButton("💳 Upload Payment Proof", callback_data=f"esc:pay:{did}")])
-        elif d["status"] == "LOCKED" and uid == d["seller_id"]:
-            kb.append([InlineKeyboardButton("📢 Ad Posted (Notify Buyer)", callback_data=f"esc:post:{did}")])
-        elif d["status"] in ("LOCKED", "AD_POSTED") and uid == d["buyer_id"]:
-            kb.append([InlineKeyboardButton("✅ Release Payment", callback_data=f"esc:rel:{did}"), InlineKeyboardButton("⚠️ Dispute", callback_data=f"esc:disp:{did}")])
-        kb.append([InlineKeyboardButton("◀️ Back", callback_data="esc:list")])
-        await safe_edit(query.message, f"🤝 <b>DEAL #{did}</b>\n• Status: <b>{d['status']}</b>\n• Channel: <code>{html.escape(d['channel'])}</code> | Amount: <b>₹{d['amount']}</b>", InlineKeyboardMarkup(kb))
-        return
 
-    if data.startswith("esc:acc:") or data.startswith("esc:dec:"):
-        _, act, did = data.split(":")
-        d = await eng.ESCROW_COLL.find_one({"deal_id": did}) if eng.ESCROW_COLL is not None else None
-        if d:
-            new_st = "ACCEPTED" if act == "acc" else "CANCELLED"
-            await eng.ESCROW_COLL.update_one({"deal_id": did}, {"$set": {"status": new_st}})
-            await safe_edit(query.message, f"✅ Deal #{did}: <b>{new_st}</b>", user_footer_kb(lang, "esc:list"))
+        # --- Instant Support ---
+        if data == "sup:ask":
+            PENDING_INPUT[uid] = {"action": "sup:send"}
+            await safe_edit(query.message, "🆘 <b>INSTANT HELP & SUPPORT</b>\n\nApna sawal, problem ya screenshot yahan bhejein — seedha Admin ko jayega aur yahin reply aayega:", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:main")]]), bot=bot, uid=uid)
+            return
+
+        if data.startswith("sup:rep:") and uid == OWNER_ID:
+            t_uid = int(data.split(":")[2])
+            PENDING_INPUT[uid] = {"action": "adm:reply_user", "target_uid": t_uid}
+            await safe_edit(query.message, f"💬 User <code>{t_uid}</code> ke liye reply likhein:", InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel", callback_data="hub:adm")]]), bot=bot, uid=uid)
+            return
+
+        # --- Download Studio ---
+        if data == "hub:dl":
+            await safe_edit(
+                query.message,
+                "🎬 <b>ALL-IN-ONE DOWNLOAD STUDIO</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                "• <b>Video/Reel Link:</b> Insta, FB, X, YT, Pinterest, Reddit (Real Quality Buttons!)\n"
+                "• <b>Song Search:</b> Gane ka naam likh kar MP3 download\n"
+                "• <b>Video-to-MP3:</b> Kisi bhi video file se MP3 audio nikalein\n"
+                "• <b>HD Thumbnail & Direct File URL Uploader</b>",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🎥 Video / Reel Link", callback_data="dl:vid"), InlineKeyboardButton("🎵 Song Search (MP3)", callback_data="dl:sng")],
+                    [InlineKeyboardButton("🎧 Video to MP3", callback_data="dl:v2a"), InlineKeyboardButton("🖼️ HD Thumbnail", callback_data="dl:th")],
+                    [InlineKeyboardButton("🔗 Direct File URL", callback_data="dl:dir"), InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
+                ]),
+                bot=bot, uid=uid,
+            )
+            return
+
+        if data in ("dl:vid", "dl:sng", "dl:th", "dl:dir", "dl:v2a"):
+            PENDING_INPUT[uid] = {"action": data}
+            prompts = {
+                "dl:vid": "🎥 Video/Reel ka Link paste karein — available qualities dikhaunga:",
+                "dl:sng": "🎵 Gane ka naam likhein (Example: <code>Kesariya Arijit</code>):",
+                "dl:th": "🖼️ YouTube/Insta post ka link bhejein (HD Thumbnail ke liye):",
+                "dl:dir": "🔗 Direct file URL (<code>.mp4/.pdf/.mp3/.zip</code>) bhejein (max 45MB):",
+                "dl:v2a": "🎧 Telegram par koi bhi <b>Video</b> upload/forward karein — main turant uska <b>MP3 Audio</b> nikal dunga:",
+            }
+            await safe_edit(query.message, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:dl")]]), bot=bot, uid=uid)
+            return
+
+        if data.startswith("dl:do:"):
+            _, _, h, choice = data.split(":", 3)
+            url = eng.URL_STORE.get(h)
+            if not url:
+                await safe_edit(query.message, "❌ Link expire ho gaya! Dobara link paste karein.", user_footer_kb(lang, "hub:dl"), bot=bot, uid=uid)
+                return
+            if uid in ACTIVE_USER_JOBS:
+                await safe_edit(query.message, "⏳ Aapka ek download pehle se chal raha hai — uske complete hone ka wait karein.", bot=bot, uid=uid)
+                return
+            ok, rem = await eng.consume_credit(uid, OWNER_ID, 1)
+            if not ok:
+                await safe_edit(query.message, i18n.tr(lang, "no_credits"), user_footer_kb(lang, "hub:pro"), bot=bot, uid=uid)
+                return
+            ACTIVE_USER_JOBS.add(uid)
+            m = await safe_edit(query.message, f"⚡ <b>Starting Download ({choice})...</b>\n<code>▰▱▱▱▱</code> (Credits left: {rem})", bot=bot, uid=uid)
+            mid = m.message_id if hasattr(m, "message_id") else query.message.message_id
+            asyncio.create_task(run_video_download(bot, uid, mid, url, choice, uid, lang))
+            return
+
+        # --- AI Super Studio ---
+        if data == "hub:ai":
+            await safe_edit(
+                query.message,
+                "🤖 <b>AI SUPER STUDIO (ChatGPT + Gemini)</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                "• <b>Continuous AI Chat:</b> Lagatar baatein/sawal karein + 1-Tap PDF!\n"
+                "• <b>Photo Doubt Solver & PDF Summarizer</b>\n"
+                "• <b>Letter/Application PDF, Translator, Viral Hooks & Scam X-Ray</b>",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("💬 Start AI Chat (Continuous)", callback_data="ai:chat")],
+                    [InlineKeyboardButton("📸 Photo Doubt Solver", callback_data="ai:doubt"), InlineKeyboardButton("📄 PDF Summarizer", callback_data="ai:pdfsum")],
+                    [InlineKeyboardButton("✉️ Letter/App PDF", callback_data="ai:letter"), InlineKeyboardButton("🌐 Pro Translator", callback_data="ai:trans")],
+                    [InlineKeyboardButton("✍️ Viral Hooks", callback_data="ai:writer"), InlineKeyboardButton("🛡️ Scam X-Ray", callback_data="ai:scam")],
+                    [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
+                ]),
+                bot=bot, uid=uid,
+            )
+            return
+
+        if data == "ai:chat":
+            PENDING_INPUT[uid] = {"action": "ai:chat"}
+            AI_HISTORY[uid] = []
+            await safe_edit(
+                query.message,
+                f"🤖 <b>AI CHAT MODE ON ({i18n.LANGUAGES.get(lang, lang)})</b>\n\n"
+                "Koi bhi <b>Sawal likhein</b>, <b>Photo bhejein</b>, ya <b>PDF bhejein</b> — lagatar ChatGPT/Gemini ki tarah baatein karein!",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🚪 Exit AI Chat", callback_data="hub:main")]]),
+                bot=bot, uid=uid,
+            )
+            return
+
+        if data == "ai:pdf":
+            last = LAST_AI_OUTPUT.get(uid)
+            if not last:
+                await safe_edit(query.message, "❌ Koi recent AI answer nahi mila!", user_footer_kb(lang, "hub:ai"), bot=bot, uid=uid)
+                return
+            pdf_bytes = await asyncio.to_thread(eng._make_clean_text_pdf, last[0], last[1])
+            bio = BytesIO(pdf_bytes); bio.name = "AI_Notes.pdf"
+            await bot.send_document(uid, bio, caption="📄 <b>Clean AI Notes PDF!</b>", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "hub:ai"))
+            return
+
+        if data in ("ai:doubt", "ai:pdfsum", "ai:letter", "ai:trans", "ai:writer", "ai:scam"):
+            PENDING_INPUT[uid] = {"action": data}
+            prompts = {
+                "ai:doubt": "📸 Kisi bhi Maths/Science/Coding sawal ki <b>Photo</b> bhejein — step-by-step solve karunga:",
+                "ai:pdfsum": "📄 Apni <b>PDF File</b> upload karein — main clean summary aur key points nikal dunga:",
+                "ai:letter": "✉️ Kis topic par Application / Letter / Notice chahiye? (e.g. <code>2 days sick leave for office/school</code>) — ready PDF banaunga:",
+                "ai:trans": "🌐 Jo text translate karna hai wo bhejein aur language likhein (e.g. <code>Translate to Marathi: Hello how are you</code>):",
+                "ai:writer": "✍️ Video/Post ka topic likhein — Viral Hooks, Caption & Hashtags banaunga:",
+                "ai:scam": "🛡️ Koi bhi shakki link (https://...) bhejein — Fake/Safe X-Ray check karunga:",
+            }
+            await safe_edit(query.message, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:ai")]]), bot=bot, uid=uid)
+            return
+
+        # --- Study, Custom Quiz & Career ---
+        if data == "hub:car":
+            await safe_edit(
+                query.message,
+                "🎓 <b>STUDY, CUSTOM QUIZ & CAREER HUB</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                "• <b>Custom Quiz:</b> Topic, Question Count (5–20) aur Level chuno!\n"
+                "• <b>AI Flashcards, Interview Coach, Govt Schemes & ATS Resume</b>",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🎯 Custom Quiz Builder", callback_data="car:quiz"), InlineKeyboardButton("🃏 AI Flashcards", callback_data="car:flash")],
+                    [InlineKeyboardButton("🏛️ Govt Scheme Finder", callback_data="car:scheme"), InlineKeyboardButton("📄 ATS Resume Fix", callback_data="car:ats")],
+                    [InlineKeyboardButton("🗣️ Interview Coach", callback_data="car:int"), InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
+                ]),
+                bot=bot, uid=uid,
+            )
+            return
+
+        if data == "car:quiz":
+            PENDING_INPUT[uid] = {"action": "qz:topic"}
+            await safe_edit(query.message, "🎯 <b>CUSTOM QUIZ (Step 1/3)</b>\n\nTopic likhein (e.g. <code>SSC Maths, Indian Polity, Python</code>):", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:car")]]), bot=bot, uid=uid)
+            return
+
+        if data.startswith("qz:cnt:"):
+            cnt = int(data.split(":")[2])
+            qdata = QUIZ_STATE.get(uid, {})
+            qdata["count"] = cnt
+            QUIZ_STATE[uid] = qdata
+            await safe_edit(
+                query.message,
+                f"🎯 <b>Difficulty Level (Step 3/3)</b>\nTopic: <b>{html.escape(qdata.get('topic', ''))}</b> | Questions: <b>{cnt}</b>",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🟢 Easy", callback_data="qz:dif:Easy"), InlineKeyboardButton("🟡 Medium", callback_data="qz:dif:Medium"), InlineKeyboardButton("🔴 Hard", callback_data="qz:dif:Hard")],
+                    [InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:car")],
+                ]),
+                bot=bot, uid=uid,
+            )
+            return
+
+        if data.startswith("qz:dif:"):
+            diff = data.split(":")[2]
+            qdata = QUIZ_STATE.get(uid, {})
+            topic, cnt = qdata.get("topic", "GK"), qdata.get("count", 5)
+            ok, _ = await eng.consume_credit(uid, OWNER_ID, 1)
+            if not ok:
+                await safe_edit(query.message, i18n.tr(lang, "no_credits"), user_footer_kb(lang, "hub:pro"), bot=bot, uid=uid)
+                return
+            await safe_edit(query.message, f"⚡ <b>Generating {cnt} {diff} Questions...</b>\n<code>▰▰▰▱▱</code>", bot=bot, uid=uid)
+            raw, ok_ai, _ = await eng.ask_ai(
+                f'Create {cnt} {diff}-level MCQs on "{topic}". {i18n.ai_lang_instruction(lang)} '
+                f'Return ONLY valid JSON array: [{{"q":"question","opts":["A","B","C","D"],"ans":0,"exp":"short explanation"}}]'
+            )
+            if not ok_ai:
+                await notify_owner_error(bot, uid, "Quiz AI", raw)
+                await safe_edit(query.message, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "car:quiz"), bot=bot, uid=uid)
+                return
             try:
-                await context.bot.send_message(d["buyer_id"], f"🎉 Deal <b>#{did}</b> status updated to <b>{new_st}</b>! ('My Deals' check karein)", parse_mode=ParseMode.HTML)
-            except Exception:
-                pass
-        return
+                qs = json.loads(re.sub(r"```json|```", "", raw).strip())
+                QUIZ_STATE[uid] = {"topic": topic, "questions": qs, "score": 0, "wrong": []}
+                q0 = qs[0]
+                kb = [[InlineKeyboardButton(f"{chr(65+i)}. {opt[:42]}", callback_data=f"qz:ans:0:{i}:{q0['ans']}")] for i, opt in enumerate(q0["opts"][:4])]
+                kb.append([InlineKeyboardButton("🚪 Quit Quiz", callback_data="hub:car")])
+                await safe_edit(query.message, f"🎯 <b>Q1/{len(qs)} ({diff}):</b>\n\n{html.escape(q0['q'])}", InlineKeyboardMarkup(kb), bot=bot, uid=uid)
+            except Exception as e:
+                await notify_owner_error(bot, uid, "Quiz Parse", str(e))
+                await safe_edit(query.message, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "car:quiz"), bot=bot, uid=uid)
+            return
 
-    if data.startswith("esc:pay:"):
-        did = data.split(":")[2]
-        PENDING_INPUT[uid] = {"action": "esc:proof", "deal_id": did}
-        await safe_edit(query.message, f"💳 Deal <b>#{did}</b> ke liye UPI <code>{html.escape(UPI_ID)}</code> par pay karke Screenshot bhejein:", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="esc:list")]]))
-        return
-
-    if data.startswith("esc:lock:") and uid == OWNER_ID:
-        did = data.split(":")[2]
-        d = await eng.ESCROW_COLL.find_one({"deal_id": did}) if eng.ESCROW_COLL is not None else None
-        if d:
-            await eng.ESCROW_COLL.update_one({"deal_id": did}, {"$set": {"status": "LOCKED"}})
-            await safe_edit(query.message, f"🔒 Deal #{did} Payment LOCKED!")
-            for t in (d["buyer_id"], d["seller_id"]):
+        if data.startswith("qz:ans:"):
+            _, idx_s, chosen_s, corr_s = data.split(":")
+            idx, chosen, corr = int(idx_s), int(chosen_s), int(corr_s)
+            qstate = QUIZ_STATE.get(uid)
+            if not qstate or idx >= len(qstate["questions"]):
                 try:
-                    await context.bot.send_message(t, f"🔒 <b>Deal #{did} Payment Locked!</b> Seller ab channel me Ad post karein.", parse_mode=ParseMode.HTML)
+                    await query.answer("Quiz expire ho gaya!", show_alert=True)
                 except Exception:
                     pass
-        return
+                return
+            qitem = qstate["questions"][idx]
+            if chosen == corr:
+                qstate["score"] += 1
+                try:
+                    await query.answer("✅ Sahi Jawab!")
+                except Exception:
+                    pass
+            else:
+                qstate["wrong"].append(f"Q{idx+1}: {qitem['q']}\n✅ Sahi: {qitem['opts'][corr]}")
+                try:
+                    await query.answer(f"❌ Galat! Sahi: {qitem['opts'][corr]}", show_alert=True)
+                except Exception:
+                    pass
 
-    if data.startswith("esc:post:"):
-        did = data.split(":")[2]
-        d = await eng.ESCROW_COLL.find_one({"deal_id": did}) if eng.ESCROW_COLL is not None else None
-        if d:
-            await eng.ESCROW_COLL.update_one({"deal_id": did}, {"$set": {"status": "AD_POSTED"}})
-            await safe_edit(query.message, "📢 Buyer ko notify kar diya!", user_footer_kb(lang, "esc:list"))
+            next_idx = idx + 1
+            if next_idx < len(qstate["questions"]):
+                nq = qstate["questions"][next_idx]
+                kb = [[InlineKeyboardButton(f"{chr(65+i)}. {opt[:42]}", callback_data=f"qz:ans:{next_idx}:{i}:{nq['ans']}")] for i, opt in enumerate(nq["opts"][:4])]
+                kb.append([InlineKeyboardButton("🚪 Quit Quiz", callback_data="hub:car")])
+                await safe_edit(query.message, f"🎯 <b>Q{next_idx+1}/{len(qstate['questions'])}:</b>\n\n{html.escape(nq['q'])}\n\n<i>Info: {html.escape(qitem.get('exp', ''))}</i>", InlineKeyboardMarkup(kb), bot=bot, uid=uid)
+            else:
+                tot, sc = len(qstate["questions"]), qstate["score"]
+                wrong_txt = "\n\n".join(qstate["wrong"][:6]) or "🎉 Saare jawab sahi the!"
+                LAST_AI_OUTPUT[uid] = (f"Quiz: {qstate.get('topic', 'Study')}", "\n\n".join(f"Q{i+1}: {x['q']}\nAns: {x['opts'][x['ans']]}" for i, x in enumerate(qstate["questions"])))
+                QUIZ_STATE.pop(uid, None)
+                await safe_edit(
+                    query.message,
+                    f"🏆 <b>QUIZ COMPLETE!</b>\nScore: <b>{sc} / {tot}</b>\n\n<b>Wrong Answers Review:</b>\n{html.escape(wrong_txt[:1800])}",
+                    InlineKeyboardMarkup([[InlineKeyboardButton("📄 Quiz PDF", callback_data="ai:pdf"), InlineKeyboardButton("🔄 New Quiz", callback_data="car:quiz")], [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")]]),
+                    bot=bot, uid=uid,
+                )
+            return
+
+        if data in ("car:scheme", "car:ats", "car:flash", "car:int"):
+            PENDING_INPUT[uid] = {"action": data}
+            prompts = {
+                "car:scheme": "🏛️ Apni details likhein (e.g. <code>Age 24, UP, Business ya Student, OBC</code>):",
+                "car:ats": "📄 Apna <b>Resume PDF</b> upload karein (ya text paste karein):",
+                "car:flash": "🃏 Kis chapter/topic ke <b>10 Rapid Revision Flashcards</b> chahiye?",
+                "car:int": "🗣️ Kis job role ke liye Interview Prep chahiye? (e.g. <code>Python Developer Fresher</code>):",
+            }
+            await safe_edit(query.message, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:car")]]), bot=bot, uid=uid)
+            return
+
+        # --- Creator & Ad-Escrow ---
+        if data == "hub:cr":
+            await safe_edit(
+                query.message,
+                "📡 <b>CREATOR SEO & SAFE AD-ESCROW</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                "• Google + Telegram Directory, Bio SEO, Post Formatter aur Safe Ad-Escrow!",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ List Channel (SEO)", callback_data="cr:add"), InlineKeyboardButton("🔍 Find Channels", callback_data="cr:find")],
+                    [InlineKeyboardButton("📡 Bio SEO Fixer", callback_data="cr:seo"), InlineKeyboardButton("✨ Viral Post Formatter", callback_data="cr:postfmt")],
+                    [InlineKeyboardButton("🤝 Safe Ad-Escrow", callback_data="esc:menu"), InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
+                ]),
+                bot=bot, uid=uid,
+            )
+            return
+
+        if data in ("cr:add", "cr:find", "cr:seo", "cr:postfmt"):
+            PENDING_INPUT[uid] = {"action": data}
+            prompts = {
+                "cr:add": "➕ Public Channel ka <code>@username | Category</code> bhejein (e.g. <code>@MyTech | Tech</code>):",
+                "cr:find": "🔍 Kis topic ke channels dhoondhne hain?",
+                "cr:seo": "📡 Apne Channel ka Topic & Bio bhejein — SEO Title, Bio & Keywords banaunga:",
+                "cr:postfmt": "✨ Apna rough post text bhejein — main usse clean emojis + bold formatting ke saath viral post banaunga:",
+            }
+            await safe_edit(query.message, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:cr")]]), bot=bot, uid=uid)
+            return
+
+        if data == "esc:menu":
+            await safe_edit(
+                query.message,
+                "🤝 <b>SAFE AD-ESCROW SYSTEM</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                "1️⃣ Buyer nayi Deal shuru karega (Seller ID + Channel + ₹ Amount).\n"
+                "2️⃣ Seller Accept karega ➔ Buyer Payment lock karega ➔ Ad post hone par Release!",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ Start New Ad Deal", callback_data="esc:new"), InlineKeyboardButton("📋 My Deals", callback_data="esc:list")],
+                    [InlineKeyboardButton("◀️ Back", callback_data="hub:cr")],
+                ]),
+                bot=bot, uid=uid,
+            )
+            return
+
+        if data == "esc:new":
+            PENDING_INPUT[uid] = {"action": "esc:seller"}
+            await safe_edit(query.message, "🤝 <b>NEW AD DEAL (Step 1/3)</b>\n\nSeller ki <b>Numeric User ID</b> bhejein (Seller bot me /start dabakar Profile se ID le sakta hai):", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="esc:menu")]]), bot=bot, uid=uid)
+            return
+
+        if data == "esc:list":
+            if not await eng.ensure_db():
+                await safe_edit(query.message, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "esc:menu"), bot=bot, uid=uid)
+                return
+            kb = [[InlineKeyboardButton(f"#{d['deal_id']} | ₹{d['amount']} | {d['status']}", callback_data=f"esc:v:{d['deal_id']}")] async for d in eng.ESCROW_COLL.find({"$or": [{"buyer_id": uid}, {"seller_id": uid}]}).sort("ts", -1).limit(8)]
+            if not kb:
+                kb.append([InlineKeyboardButton("➕ Start New Deal", callback_data="esc:new")])
+            kb.append([InlineKeyboardButton("◀️ Back", callback_data="esc:menu")])
+            await safe_edit(query.message, "📋 <b>AAPKI AD-ESCROW DEALS:</b>", InlineKeyboardMarkup(kb), bot=bot, uid=uid)
+            return
+
+        if data.startswith("esc:v:"):
+            did = data.split(":")[2]
+            d = await eng.ESCROW_COLL.find_one({"deal_id": did}) if eng.ESCROW_COLL is not None else None
+            if not d:
+                await safe_edit(query.message, "❌ Deal nahi mili!", user_footer_kb(lang, "esc:list"), bot=bot, uid=uid)
+                return
+            kb = []
+            if d["status"] == "PENDING_SELLER" and uid == d["seller_id"]:
+                kb.append([InlineKeyboardButton("✅ Accept Deal", callback_data=f"esc:acc:{did}"), InlineKeyboardButton("❌ Decline", callback_data=f"esc:dec:{did}")])
+            elif d["status"] == "ACCEPTED" and uid == d["buyer_id"]:
+                kb.append([InlineKeyboardButton("💳 Upload Payment Proof", callback_data=f"esc:pay:{did}")])
+            elif d["status"] == "LOCKED" and uid == d["seller_id"]:
+                kb.append([InlineKeyboardButton("📢 Ad Posted (Notify Buyer)", callback_data=f"esc:post:{did}")])
+            elif d["status"] in ("LOCKED", "AD_POSTED") and uid == d["buyer_id"]:
+                kb.append([InlineKeyboardButton("✅ Release Payment", callback_data=f"esc:rel:{did}"), InlineKeyboardButton("⚠️ Dispute", callback_data=f"esc:disp:{did}")])
+            kb.append([InlineKeyboardButton("◀️ Back", callback_data="esc:list")])
+            await safe_edit(query.message, f"🤝 <b>DEAL #{did}</b>\n• Status: <b>{d['status']}</b>\n• Channel: <code>{html.escape(d['channel'])}</code> | Amount: <b>₹{d['amount']}</b>", InlineKeyboardMarkup(kb), bot=bot, uid=uid)
+            return
+
+        if data.startswith("esc:acc:") or data.startswith("esc:dec:"):
+            _, act, did = data.split(":")
+            d = await eng.ESCROW_COLL.find_one({"deal_id": did}) if eng.ESCROW_COLL is not None else None
+            if d:
+                new_st = "ACCEPTED" if act == "acc" else "CANCELLED"
+                await eng.ESCROW_COLL.update_one({"deal_id": did}, {"$set": {"status": new_st}})
+                await safe_edit(query.message, f"✅ Deal #{did}: <b>{new_st}</b>", user_footer_kb(lang, "esc:list"), bot=bot, uid=uid)
+                try:
+                    await bot.send_message(d["buyer_id"], f"🎉 Deal <b>#{did}</b> status updated to <b>{new_st}</b>! ('My Deals' check karein)", parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+            return
+
+        if data.startswith("esc:pay:"):
+            did = data.split(":")[2]
+            PENDING_INPUT[uid] = {"action": "esc:proof", "deal_id": did}
+            await safe_edit(query.message, f"💳 Deal <b>#{did}</b> ke liye UPI <code>{html.escape(UPI_ID)}</code> par pay karke Screenshot bhejein:", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="esc:list")]]), bot=bot, uid=uid)
+            return
+
+        if data.startswith("esc:lock:") and uid == OWNER_ID:
+            did = data.split(":")[2]
+            d = await eng.ESCROW_COLL.find_one({"deal_id": did}) if eng.ESCROW_COLL is not None else None
+            if d:
+                await eng.ESCROW_COLL.update_one({"deal_id": did}, {"$set": {"status": "LOCKED"}})
+                await safe_edit(query.message, f"🔒 Deal #{did} Payment LOCKED!", bot=bot, uid=uid)
+                for t in (d["buyer_id"], d["seller_id"]):
+                    try:
+                        await bot.send_message(t, f"🔒 <b>Deal #{did} Payment Locked!</b> Seller ab channel me Ad post karein.", parse_mode=ParseMode.HTML)
+                    except Exception:
+                        pass
+            return
+
+        if data.startswith("esc:post:"):
+            did = data.split(":")[2]
+            d = await eng.ESCROW_COLL.find_one({"deal_id": did}) if eng.ESCROW_COLL is not None else None
+            if d:
+                await eng.ESCROW_COLL.update_one({"deal_id": did}, {"$set": {"status": "AD_POSTED"}})
+                await safe_edit(query.message, "📢 Buyer ko notify kar diya!", user_footer_kb(lang, "esc:list"), bot=bot, uid=uid)
+                try:
+                    await bot.send_message(d["buyer_id"], f"📢 Seller ne Deal <b>#{did}</b> ka Ad post kar diya! 'My Deals' me jakar Release karein.", parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+            return
+
+        if data.startswith("esc:rel:") or data.startswith("esc:disp:"):
+            _, act, did = data.split(":")
+            d = await eng.ESCROW_COLL.find_one({"deal_id": did}) if eng.ESCROW_COLL is not None else None
+            if d:
+                new_st = "RELEASED" if act == "rel" else "DISPUTED"
+                await eng.ESCROW_COLL.update_one({"deal_id": did}, {"$set": {"status": new_st}})
+                await safe_edit(query.message, f"✅ Deal #{did} marked <b>{new_st}</b>!", user_footer_kb(lang, "esc:list"), bot=bot, uid=uid)
+                if OWNER_ID:
+                    await bot.send_message(OWNER_ID, f"💰 <b>ESCROW {new_st}: #{did}</b> (₹{d['amount']})\nBuyer: <code>{d['buyer_id']}</code> | Seller: <code>{d['seller_id']}</code>", parse_mode=ParseMode.HTML)
+            return
+
+        # --- 10 Smart Utility Tools ---
+        if data == "hub:fl":
+            await safe_edit(
+                query.message,
+                "🧰 <b>10 SMART UTILITY & CYBER-CAFE TOOLS</b>\n━━━━━━━━━━━━━━━━━━━━━━\nKoi bhi tool chunein:",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🗜️ 20KB Photo", callback_data="fl:kb:20"), InlineKeyboardButton("🗜️ 50KB Photo", callback_data="fl:kb:50"), InlineKeyboardButton("🗜️ Custom KB", callback_data="fl:kbcust")],
+                    [InlineKeyboardButton("🪪 Passport A4 PDF", callback_data="fl:pass"), InlineKeyboardButton("📃 CamScanner PDF", callback_data="fl:scan")],
+                    [InlineKeyboardButton("📚 Merge Photos/PDF", callback_data="fl:merge"), InlineKeyboardButton("✂️ Split PDF Pages", callback_data="fl:split")],
+                    [InlineKeyboardButton("🔐 Lock PDF Pass", callback_data="fl:lock"), InlineKeyboardButton("🔄 Img ➔ JPG+PDF", callback_data="fl:imgconv")],
+                    [InlineKeyboardButton("📲 QR Code Maker", callback_data="fl:qr"), InlineKeyboardButton("🎙️ Text-to-Voice MP3", callback_data="fl:tts")],
+                    [InlineKeyboardButton("📝 Text-to-PDF", callback_data="fl:tpdf"), InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
+                ]),
+                bot=bot, uid=uid,
+            )
+            return
+
+        if data.startswith("fl:kb:"):
+            kb_val = int(data.split(":")[2])
+            PENDING_INPUT[uid] = {"action": "fl:kb_img", "target_kb": kb_val}
+            await safe_edit(query.message, f"🗜️ Apni <b>Photo</b> bhejein — exact <b>{kb_val} KB</b> ke andar compress kar dunga:", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]), bot=bot, uid=uid)
+            return
+
+        if data == "fl:kbcust":
+            PENDING_INPUT[uid] = {"action": "fl:kb_ask"}
+            await safe_edit(query.message, "🔢 Kitne KB chahiye? Number likhein (e.g. <code>35</code>):", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]), bot=bot, uid=uid)
+            return
+
+        if data == "fl:merge":
+            MERGE_BUF[uid] = []
+            PENDING_INPUT[uid] = {"action": "fl:merge_collect"}
+            await safe_edit(query.message, "📚 <b>PDF/PHOTO MERGER</b>\n\nAb ek-ek karke Photos ya PDFs bhejein, phir <b>Create Merged PDF</b> dabao!", InlineKeyboardMarkup([[InlineKeyboardButton("📑 Create Merged PDF", callback_data="fl:merge_go")], [InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]), bot=bot, uid=uid)
+            return
+
+        if data == "fl:merge_go":
+            items = MERGE_BUF.pop(uid, [])
+            PENDING_INPUT.pop(uid, None)
+            if not items:
+                await safe_edit(query.message, "❌ Pehle kam se kam 1 Photo/PDF bhejein!", user_footer_kb(lang, "fl:merge"), bot=bot, uid=uid)
+                return
+            await safe_edit(query.message, "📑 <b>Merging files...</b>", bot=bot, uid=uid)
+            pdf_bytes = await asyncio.to_thread(eng._merge_items_to_pdf, items)
+            bio = BytesIO(pdf_bytes); bio.name = "Merged.pdf"
+            await bot.send_document(uid, bio, caption=f"✅ Merged <b>{len(items)}</b> files!", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "fl:merge"))
+            await cleanup_old_menu(bot, uid)
+            return
+
+        if data in ("fl:pass", "fl:scan", "fl:split", "fl:lock", "fl:imgconv", "fl:qr", "fl:tts", "fl:tpdf"):
+            PENDING_INPUT[uid] = {"action": data}
+            prompts = {
+                "fl:pass": "🪪 1 sidhi <b>Selfie/Photo</b> bhejein — 12 Passport Photos wali A4 PDF banaunga:",
+                "fl:scan": "📃 Document ki <b>Photo</b> bhejein — clean white CamScanner PDF banaunga:",
+                "fl:split": "✂️ Apni <b>PDF File</b> bhejein aur caption me page range likhein (e.g. <code>1-3</code>):",
+                "fl:lock": "🔐 Apni <b>PDF File</b> bhejein aur caption me <b>Password</b> likhein (e.g. <code>1234</code>):",
+                "fl:imgconv": "🔄 Koi bhi <b>Image (PNG/WEBP)</b> bhejein — JPG + PDF dono dunga:",
+                "fl:qr": "📲 Koi bhi <b>Link, Text, ya UPI ID</b> bhejein — HD QR Code PNG banaunga:",
+                "fl:tts": "🎙️ Koi bhi <b>Hindi ya English Text</b> bhejein — Studio AI Voice MP3 banaunga:",
+                "fl:tpdf": "📝 Apna Text bhejein — clean formatted PDF banaunga:",
+            }
+            await safe_edit(query.message, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]), bot=bot, uid=uid)
+            return
+
+        # --- Pro & Refer ---
+        if data == "hub:ref":
+            ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{uid}"
+            kb_rows = []
+            if eng.SHORTENER_API and eng.CLAIMS_COLL is not None:
+                kb_rows.append([InlineKeyboardButton("⚡ Claim +5 Free Credits (1 Ad)", callback_data="pro:free")])
+            kb_rows.append([InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")])
+            await safe_edit(query.message, f"🎁 <b>REFER & EARN CREDITS</b>\n• Referrals: <b>{u.get('referrals', 0)}</b> | Bonus: <b>+10 Credits/friend</b>\n\n🔗 <b>Invite Link:</b>\n<code>{ref_link}</code>", InlineKeyboardMarkup(kb_rows), bot=bot, uid=uid)
+            return
+
+        if data == "pro:free":
+            slink = await eng.create_shortener_reward_link(uid)
+            if slink:
+                await safe_edit(query.message, "🎁 Link open karke +5 Credits pao:", InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Claim +5 Credits", url=slink)], [InlineKeyboardButton("◀️ Back", callback_data="hub:ref")]]), bot=bot, uid=uid)
+            return
+
+        if data == "hub:pro":
+            text, mk = build_pro_menu(u)
+            await safe_edit(query.message, text, mk, bot=bot, uid=uid)
+            return
+
+        if data == "pro:coup":
+            PENDING_INPUT[uid] = {"action": "apply_coupon"}
+            await safe_edit(query.message, "🎟️ Coupon Code bhejein (e.g. <code>SAVE50</code>):", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:pro")]]), bot=bot, uid=uid)
+            return
+
+        if data.startswith("pro:buy:"):
+            pid = data.split(":")[2]
+            pinfo = PLANS.get(pid)
+            if not pinfo:
+                return
+            final_p = max(1, int(pinfo["price"] * (100 - u.get("discount", 0)) / 100))
+            PENDING_INPUT[uid] = {"action": "pay_proof", "plan": pid, "amount": final_p}
+            await safe_edit(query.message, f"💳 <b>{pinfo['label']} (₹{final_p})</b>\nUPI: <code>{html.escape(UPI_ID)}</code>\n\nPay karke <b>Screenshot / UTR</b> bhejein:", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:pro")]]), bot=bot, uid=uid)
+            return
+
+        # --- OWNER CONTROL CENTER ---
+        if data == "hub:adm" and uid == OWNER_ID:
+            tot_u = await eng.USERS_COLL.count_documents({}) if eng.USERS_COLL is not None else len(eng.USER_RAM_CACHE)
+            tot_c = await eng.CACHE_COLL.count_documents({}) if eng.CACHE_COLL is not None else 0
+            db_stat = "🟢 Connected" if eng.DB is not None else "🔴 Disconnected"
+            await safe_edit(
+                query.message,
+                f"👑 <b>OWNER CONTROL CENTER</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• MongoDB: <b>{db_stat}</b>\n• Users: <b>{tot_u}</b> | Cached Videos: <b>{tot_c}</b>\n"
+                f"• Active AI Models: <code>{', '.join(eng.ACTIVE_GEMINI_MODELS[:2])}</code>\n"
+                f"• YT Cookies: <b>{'🟢 Loaded' if os.path.exists(eng.COOKIES_PATH) else '🟡 Not Set'}</b>\n"
+                f"• Stats: DL={eng.STATS['downloads']} (Hits: {eng.STATS['cache_hits']}) | AI={eng.STATS['ai_queries']}",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🩺 Live Test (AI + DB + DL)", callback_data="adm:test"), InlineKeyboardButton("🍪 Upload YT Cookies", callback_data="adm:cookies")],
+                    [InlineKeyboardButton("📢 Broadcast All", callback_data="adm:bc"), InlineKeyboardButton("🎟️ Create Coupon", callback_data="adm:coup")],
+                    [InlineKeyboardButton("👑 Grant Pro / Credits", callback_data="adm:grant"), InlineKeyboardButton("🏠 User Menu", callback_data="hub:main")],
+                ]),
+                bot=bot, uid=uid,
+            )
+            return
+
+        if data == "adm:test" and uid == OWNER_ID:
+            await safe_edit(query.message, "🩺 <b>Testing MongoDB, AI & yt-dlp...</b>", bot=bot, uid=uid)
+            db_ok = await eng.ensure_db()
+            if db_ok and eng.CLIENT is not None:
+                try:
+                    await eng.CLIENT.admin.command("ping")
+                except Exception as pe:
+                    db_ok = False
+                    eng.DB_LAST_ERROR = str(pe)
+            ai_res, ai_ok, ai_prov = await eng.ask_ai("Reply in 3 words: System Working Great")
+            yt_p = await asyncio.create_subprocess_exec("yt-dlp", "--version", stdout=asyncio.subprocess.PIPE)
+            yt_o, _ = await yt_p.communicate()
+            yt_v = yt_o.decode().strip() if yt_o else "Missing"
+            await safe_edit(
+                query.message,
+                f"🩺 <b>OWNER DIAGNOSTIC REPORT</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>MongoDB:</b> {'🟢 Ping OK!' if db_ok else '🔴 FAILED: ' + html.escape(eng.DB_LAST_ERROR[:110])}\n"
+                f"• <b>AI Engine:</b> {'🟢 WORKING (' + ai_prov + ')' if ai_ok else '🔴 FAILED: ' + html.escape(ai_res[:130])}\n"
+                f"• <b>yt-dlp:</b> <code>{html.escape(yt_v)}</code> | Cookies: {'🟢 Yes' if os.path.exists(eng.COOKIES_PATH) else '🟡 No'}",
+                InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Owner Panel", callback_data="hub:adm")]]),
+                bot=bot, uid=uid,
+            )
+            return
+
+        if data == "adm:cookies" and uid == OWNER_ID:
+            PENDING_INPUT[uid] = {"action": "adm:cookies"}
+            await safe_edit(query.message, "🍪 Apni <code>cookies.txt</code> file bhejein (MongoDB me save hogi):", InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel", callback_data="hub:adm")]]), bot=bot, uid=uid)
+            return
+
+        if data in ("adm:bc", "adm:coup", "adm:grant") and uid == OWNER_ID:
+            PENDING_INPUT[uid] = {"action": data}
+            msgs = {
+                "adm:bc": "📢 Broadcast message bhejein (text/photo/video):",
+                "adm:coup": "🎟️ Format: <code>CODE | DISCOUNT_PERCENT</code> (e.g. <code>SAVE50 | 50</code>):",
+                "adm:grant": "👑 Format: <code>USER_ID</code> (30d Pro) ya <code>USER_ID | CREDITS</code>:",
+            }
+            await safe_edit(query.message, msgs[data], InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel", callback_data="hub:adm")]]), bot=bot, uid=uid)
+            return
+
+        if data.startswith("payok:") and uid == OWNER_ID:
+            _, t_uid_s, pid = data.split(":")
+            t_uid = int(t_uid_s)
+            days = PLANS.get(pid, {}).get("days", 30)
+            await eng.update_user_field(t_uid, {"pro_until": time.time() + days * 86400, "discount": 0})
+            await safe_edit(query.message, f"✅ User <code>{t_uid}</code> Pro activated!", bot=bot, uid=uid)
             try:
-                await context.bot.send_message(d["buyer_id"], f"📢 Seller ne Deal <b>#{did}</b> ka Ad post kar diya! 'My Deals' me jakar Release karein.", parse_mode=ParseMode.HTML)
+                await bot.send_message(t_uid, f"🎉 <b>Aapka {PLANS.get(pid, {}).get('label', 'Pro')} Activate Ho Gaya Hai!</b> /start", parse_mode=ParseMode.HTML)
             except Exception:
                 pass
-        return
-
-    if data.startswith("esc:rel:") or data.startswith("esc:disp:"):
-        _, act, did = data.split(":")
-        d = await eng.ESCROW_COLL.find_one({"deal_id": did}) if eng.ESCROW_COLL is not None else None
-        if d:
-            new_st = "RELEASED" if act == "rel" else "DISPUTED"
-            await eng.ESCROW_COLL.update_one({"deal_id": did}, {"$set": {"status": new_st}})
-            await safe_edit(query.message, f"✅ Deal #{did} marked <b>{new_st}</b>!", user_footer_kb(lang, "esc:list"))
-            if OWNER_ID:
-                await context.bot.send_message(OWNER_ID, f"💰 <b>ESCROW {new_st}: #{did}</b> (₹{d['amount']})\nBuyer: <code>{d['buyer_id']}</code> | Seller: <code>{d['seller_id']}</code>", parse_mode=ParseMode.HTML)
-        return
-
-    # --- 10 Smart Utility Tools ---
-    if data == "hub:fl":
-        await safe_edit(
-            query.message,
-            "🧰 <b>10 SMART UTILITY & CYBER-CAFE TOOLS</b>\n━━━━━━━━━━━━━━━━━━━━━━\nKoi bhi tool chunein:",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("🗜️ 20KB Photo", callback_data="fl:kb:20"), InlineKeyboardButton("🗜️ 50KB Photo", callback_data="fl:kb:50"), InlineKeyboardButton("🗜️ Custom KB", callback_data="fl:kbcust")],
-                [InlineKeyboardButton("🪪 Passport A4 PDF", callback_data="fl:pass"), InlineKeyboardButton("📃 CamScanner PDF", callback_data="fl:scan")],
-                [InlineKeyboardButton("📚 Merge Photos/PDF", callback_data="fl:merge"), InlineKeyboardButton("✂️ Split PDF Pages", callback_data="fl:split")],
-                [InlineKeyboardButton("🔐 Lock PDF Pass", callback_data="fl:lock"), InlineKeyboardButton("🔄 Img ➔ JPG+PDF", callback_data="fl:imgconv")],
-                [InlineKeyboardButton("📲 QR Code Maker", callback_data="fl:qr"), InlineKeyboardButton("🎙️ Text-to-Voice MP3", callback_data="fl:tts")],
-                [InlineKeyboardButton("📝 Text-to-PDF", callback_data="fl:tpdf"), InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
-            ]),
-        )
-        return
-
-    if data.startswith("fl:kb:"):
-        kb_val = int(data.split(":")[2])
-        PENDING_INPUT[uid] = {"action": "fl:kb_img", "target_kb": kb_val}
-        await safe_edit(query.message, f"🗜️ Apni <b>Photo</b> bhejein — exact <b>{kb_val} KB</b> ke andar compress kar dunga:", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]))
-        return
-
-    if data == "fl:kbcust":
-        PENDING_INPUT[uid] = {"action": "fl:kb_ask"}
-        await safe_edit(query.message, "🔢 Kitne KB chahiye? Number likhein (e.g. <code>35</code>):", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]))
-        return
-
-    if data == "fl:merge":
-        MERGE_BUF[uid] = []
-        PENDING_INPUT[uid] = {"action": "fl:merge_collect"}
-        await safe_edit(query.message, "📚 <b>PDF/PHOTO MERGER</b>\n\nAb ek-ek karke Photos ya PDFs bhejein, phir <b>Create Merged PDF</b> dabao!", InlineKeyboardMarkup([[InlineKeyboardButton("📑 Create Merged PDF", callback_data="fl:merge_go")], [InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]))
-        return
-
-    if data == "fl:merge_go":
-        items = MERGE_BUF.pop(uid, [])
-        PENDING_INPUT.pop(uid, None)
-        if not items:
-            await safe_edit(query.message, "❌ Pehle kam se kam 1 Photo/PDF bhejein!", user_footer_kb(lang, "fl:merge"))
             return
-        await safe_edit(query.message, "📑 <b>Merging files...</b>")
-        pdf_bytes = await asyncio.to_thread(eng._merge_items_to_pdf, items)
-        bio = BytesIO(pdf_bytes); bio.name = "Merged.pdf"
-        await context.bot.send_document(uid, bio, caption=f"✅ Merged <b>{len(items)}</b> files!", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "fl:merge"))
-        await cleanup_old_menu(context.bot, uid)
-        return
 
-    if data in ("fl:pass", "fl:scan", "fl:split", "fl:lock", "fl:imgconv", "fl:qr", "fl:tts", "fl:tpdf"):
-        PENDING_INPUT[uid] = {"action": data}
-        prompts = {
-            "fl:pass": "🪪 1 sidhi <b>Selfie/Photo</b> bhejein — 12 Passport Photos wali A4 PDF banaunga:",
-            "fl:scan": "📃 Document ki <b>Photo</b> bhejein — clean white CamScanner PDF banaunga:",
-            "fl:split": "✂️ Apni <b>PDF File</b> bhejein aur caption me page range likhein (e.g. <code>1-3</code>):",
-            "fl:lock": "🔐 Apni <b>PDF File</b> bhejein aur caption me <b>Password</b> likhein (e.g. <code>1234</code>):",
-            "fl:imgconv": "🔄 Koi bhi <b>Image (PNG/WEBP)</b> bhejein — JPG + PDF dono dunga:",
-            "fl:qr": "📲 Koi bhi <b>Link, Text, ya UPI ID</b> bhejein — HD QR Code PNG banaunga:",
-            "fl:tts": "🎙️ Koi bhi <b>Hindi ya English Text</b> bhejein — Studio AI Voice MP3 banaunga:",
-            "fl:tpdf": "📝 Apna Text bhejein — clean formatted PDF banaunga:",
-        }
-        await safe_edit(query.message, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]))
-        return
-
-    # --- Pro & Refer ---
-    if data == "hub:ref":
-        ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{uid}"
-        kb_rows = []
-        if eng.SHORTENER_API and eng.CLAIMS_COLL is not None:
-            kb_rows.append([InlineKeyboardButton("⚡ Claim +5 Free Credits (1 Ad)", callback_data="pro:free")])
-        kb_rows.append([InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")])
-        await safe_edit(query.message, f"🎁 <b>REFER & EARN CREDITS</b>\n• Referrals: <b>{u.get('referrals', 0)}</b> | Bonus: <b>+10 Credits/friend</b>\n\n🔗 <b>Invite Link:</b>\n<code>{ref_link}</code>", InlineKeyboardMarkup(kb_rows))
-        return
-
-    if data == "pro:free":
-        slink = await eng.create_shortener_reward_link(uid)
-        if slink:
-            await safe_edit(query.message, "🎁 Link open karke +5 Credits pao:", InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Claim +5 Credits", url=slink)], [InlineKeyboardButton("◀️ Back", callback_data="hub:ref")]]))
-        return
-
-    if data == "hub:pro":
-        text, mk = build_pro_menu(u)
-        await safe_edit(query.message, text, mk)
-        return
-
-    if data == "pro:coup":
-        PENDING_INPUT[uid] = {"action": "apply_coupon"}
-        await safe_edit(query.message, "🎟️ Coupon Code bhejein (e.g. <code>SAVE50</code>):", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:pro")]]))
-        return
-
-    if data.startswith("pro:buy:"):
-        pid = data.split(":")[2]
-        pinfo = PLANS.get(pid)
-        if not pinfo:
-            return
-        final_p = max(1, int(pinfo["price"] * (100 - u.get("discount", 0)) / 100))
-        PENDING_INPUT[uid] = {"action": "pay_proof", "plan": pid, "amount": final_p}
-        await safe_edit(query.message, f"💳 <b>{pinfo['label']} (₹{final_p})</b>\nUPI: <code>{html.escape(UPI_ID)}</code>\n\nPay karke <b>Screenshot / UTR</b> bhejein:", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:pro")]]))
-        return
-
-    # --- OWNER CONTROL CENTER ---
-    if data == "hub:adm" and uid == OWNER_ID:
-        tot_u = await eng.USERS_COLL.count_documents({}) if eng.USERS_COLL is not None else len(eng.USER_RAM_CACHE)
-        tot_c = await eng.CACHE_COLL.count_documents({}) if eng.CACHE_COLL is not None else 0
-        db_stat = "🟢 Connected" if eng.DB is not None else "🔴 Disconnected"
-        await safe_edit(
-            query.message,
-            f"👑 <b>OWNER CONTROL CENTER</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• MongoDB: <b>{db_stat}</b>\n• Users: <b>{tot_u}</b> | Cached Videos: <b>{tot_c}</b>\n"
-            f"• Active AI Models: <code>{', '.join(eng.ACTIVE_GEMINI_MODELS[:2])}</code>\n"
-            f"• YT Cookies: <b>{'🟢 Loaded' if os.path.exists(eng.COOKIES_PATH) else '🟡 Not Set'}</b>\n"
-            f"• Stats: DL={eng.STATS['downloads']} (Hits: {eng.STATS['cache_hits']}) | AI={eng.STATS['ai_queries']}",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("🩺 Live Test (AI + DB + DL)", callback_data="adm:test"), InlineKeyboardButton("🍪 Upload YT Cookies", callback_data="adm:cookies")],
-                [InlineKeyboardButton("📢 Broadcast All", callback_data="adm:bc"), InlineKeyboardButton("🎟️ Create Coupon", callback_data="adm:coup")],
-                [InlineKeyboardButton("👑 Grant Pro / Credits", callback_data="adm:grant"), InlineKeyboardButton("🏠 User Menu", callback_data="hub:main")],
-            ]),
-        )
-        return
-
-    if data == "adm:test" and uid == OWNER_ID:
-        await safe_edit(query.message, "🩺 <b>Testing MongoDB, AI & yt-dlp...</b>")
-        db_ok = await eng.ensure_db()
-        if db_ok and eng.CLIENT is not None:
+        if data.startswith("payno:") and uid == OWNER_ID:
+            t_uid = int(data.split(":")[1])
+            await safe_edit(query.message, f"❌ Payment rejected for <code>{t_uid}</code>.", bot=bot, uid=uid)
             try:
-                await eng.CLIENT.admin.command("ping")
-            except Exception as pe:
-                db_ok = False
-                eng.DB_LAST_ERROR = str(pe)
-        ai_res, ai_ok, ai_prov = await eng.ask_ai("Reply in 3 words: System Working Great")
-        yt_p = await asyncio.create_subprocess_exec("yt-dlp", "--version", stdout=asyncio.subprocess.PIPE)
-        yt_o, _ = await yt_p.communicate()
-        yt_v = yt_o.decode().strip() if yt_o else "Missing"
-        await safe_edit(
-            query.message,
-            f"🩺 <b>OWNER DIAGNOSTIC REPORT</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>MongoDB:</b> {'🟢 Ping OK!' if db_ok else '🔴 FAILED: ' + html.escape(eng.DB_LAST_ERROR[:110])}\n"
-            f"• <b>AI Engine:</b> {'🟢 WORKING (' + ai_prov + ')' if ai_ok else '🔴 FAILED: ' + html.escape(ai_res[:130])}\n"
-            f"• <b>yt-dlp:</b> <code>{html.escape(yt_v)}</code> | Cookies: {'🟢 Yes' if os.path.exists(eng.COOKIES_PATH) else '🟡 No'}",
-            InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Owner Panel", callback_data="hub:adm")]]),
-        )
-        return
+                await bot.send_message(t_uid, "❌ Payment verify nahi ho paya. Sahi proof bhejein.")
+            except Exception:
+                pass
+            return
 
-    if data == "adm:cookies" and uid == OWNER_ID:
-        PENDING_INPUT[uid] = {"action": "adm:cookies"}
-        await safe_edit(query.message, "🍪 Apni <code>cookies.txt</code> file bhejein (MongoDB me save hogi):", InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel", callback_data="hub:adm")]]))
-        return
+        # Fallback for any old/expired button -> smoothly open Main Menu!
+        text, mk = build_hub_menu(u)
+        await safe_edit(query.message, text, mk, bot=bot, uid=uid)
 
-    if data in ("adm:bc", "adm:coup", "adm:grant") and uid == OWNER_ID:
-        PENDING_INPUT[uid] = {"action": data}
-        msgs = {
-            "adm:bc": "📢 Broadcast message bhejein (text/photo/video):",
-            "adm:coup": "🎟️ Format: <code>CODE | DISCOUNT_PERCENT</code> (e.g. <code>SAVE50 | 50</code>):",
-            "adm:grant": "👑 Format: <code>USER_ID</code> (30d Pro) ya <code>USER_ID | CREDITS</code>:",
-        }
-        await safe_edit(query.message, msgs[data], InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel", callback_data="hub:adm")]]))
-        return
-
-    if data.startswith("payok:") and uid == OWNER_ID:
-        _, t_uid_s, pid = data.split(":")
-        t_uid = int(t_uid_s)
-        days = PLANS.get(pid, {}).get("days", 30)
-        await eng.update_user_field(t_uid, {"pro_until": time.time() + days * 86400, "discount": 0})
-        await safe_edit(query.message, f"✅ User <code>{t_uid}</code> Pro activated!")
-        try:
-            await context.bot.send_message(t_uid, f"🎉 <b>Aapka {PLANS.get(pid, {}).get('label', 'Pro')} Activate Ho Gaya Hai!</b> /start", parse_mode=ParseMode.HTML)
-        except Exception:
-            pass
-        return
-
-    if data.startswith("payno:") and uid == OWNER_ID:
-        t_uid = int(data.split(":")[1])
-        await safe_edit(query.message, f"❌ Payment rejected for <code>{t_uid}</code>.")
-        try:
-            await context.bot.send_message(t_uid, "❌ Payment verify nahi ho paya. Sahi proof bhejein.")
-        except Exception:
-            pass
-        return
+    except Exception as e:
+        logger.error(f"Callback error ({data}): {e}", exc_info=e)
+        await notify_owner_error(bot, uid, f"Button:{data}", str(e))
+        text, mk = build_hub_menu(u)
+        await track_and_send(bot, uid, f"🔄 Menu refreshed:\n\n{text}", mk)
 
 
 # ================= MESSAGE ROUTER =================
@@ -1130,14 +1208,14 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             prompt_txt = f"{txt or 'Summarize this PDF clearly with key bullet points:'}\n\n{pdf_txt}"
 
         if not prompt_txt:
-            await safe_edit(wm, "❌ Sawal, Photo ya PDF bhejein!", user_footer_kb(lang, act))
+            await safe_edit(wm, "❌ Sawal, Photo ya PDF bhejein!", user_footer_kb(lang, act), bot=context.bot, uid=uid)
             return
 
         hist = AI_HISTORY.setdefault(uid, []) if act == "ai:chat" else None
         ans_raw, ok_ai, _ = await eng.ask_ai(prompt_txt, image_bytes=img_bytes, history=hist, system_hint=i18n.ai_lang_instruction(lang))
         if not ok_ai:
             await notify_owner_error(context.bot, uid, act, ans_raw)
-            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, act))
+            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, act), bot=context.bot, uid=uid)
             return
 
         if act == "ai:chat":
@@ -1152,9 +1230,9 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         clean_html = i18n.format_ai_html(ans_raw)
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("📄 Download PDF", callback_data="ai:pdf"), InlineKeyboardButton("🚪 Exit AI" if act == "ai:chat" else "🏠 Main Menu", callback_data="hub:main")]])
         if len(clean_html) > 3800:
-            await safe_edit(wm, clean_html[:3800] + "\n\n<i>...Poora jawab PDF me download karein 👇</i>", kb)
+            await safe_edit(wm, clean_html[:3800] + "\n\n<i>...Poora jawab PDF me download karein 👇</i>", kb, bot=context.bot, uid=uid)
         else:
-            await safe_edit(wm, clean_html, kb)
+            await safe_edit(wm, clean_html, kb, bot=context.bot, uid=uid)
         LAST_MENU_MID.pop(uid, None)
         return
 
@@ -1324,7 +1402,7 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_audio(bio, title="Extracted MP3", caption=f"🎧 Extracted via @{BOT_USERNAME}", reply_markup=user_footer_kb(lang, "dl:v2a"))
             await wm.delete(); LAST_MENU_MID.pop(uid, None)
         else:
-            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "dl:v2a"))
+            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "dl:v2a"), bot=context.bot, uid=uid)
         return
 
     if state and state["action"] == "dl:sng" and txt:
@@ -1332,11 +1410,11 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         wm = await track_and_send(context.bot, uid, f"🎵 <b>{html.escape(txt)}</b> search ho raha hai...", delete_user_msg=msg)
         tracks = await eng.search_music_tracks(txt)
         if not tracks:
-            await safe_edit(wm, "❌ Koi gana nahi mila. Thoda alag naam likh kar try karein!", user_footer_kb(lang, "dl:sng"))
+            await safe_edit(wm, "❌ Koi gana nahi mila. Thoda alag naam likh kar try karein!", user_footer_kb(lang, "dl:sng"), bot=context.bot, uid=uid)
             return
         kb = [[InlineKeyboardButton(f"🎵 {t['title']}", callback_data=f"dl:do:{eng.url_hash(t['url'])}:mp3")] for t in tracks]
         kb.append([InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")])
-        await safe_edit(wm, "🎵 <b>Download karne ke liye tap karein:</b>", InlineKeyboardMarkup(kb))
+        await safe_edit(wm, "🎵 <b>Download karne ke liye tap karein:</b>", InlineKeyboardMarkup(kb), bot=context.bot, uid=uid)
         return
 
     if state and state["action"] == "dl:dir" and txt:
@@ -1355,14 +1433,14 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 async with sess.get(m.group(1)) as r:
                     data = await r.read()
                     if r.status != 200 or len(data) > 46 * 1024 * 1024:
-                        await safe_edit(wm, "❌ File unavailable ya 46MB se badi hai.", user_footer_kb(lang, "dl:dir"))
+                        await safe_edit(wm, "❌ File unavailable ya 46MB se badi hai.", user_footer_kb(lang, "dl:dir"), bot=context.bot, uid=uid)
                         return
                     bio = BytesIO(data); bio.name = os.path.basename(m.group(1).split("?")[0])[:45] or "file.bin"
                     await msg.reply_document(bio, caption=f"✅ Downloaded via @{BOT_USERNAME}", reply_markup=user_footer_kb(lang, "dl:dir"))
                     await wm.delete(); LAST_MENU_MID.pop(uid, None)
         except Exception as e:
             await notify_owner_error(context.bot, uid, "Direct URL", str(e))
-            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "dl:dir"))
+            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "dl:dir"), bot=context.bot, uid=uid)
         return
 
     if state and state["action"] in ("dl:vid", "dl:th") and txt:
@@ -1402,7 +1480,7 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ans_raw, ok_ai, _ = await eng.ask_ai(prompts[act])
         if not ok_ai:
             await notify_owner_error(context.bot, uid, act, ans_raw)
-            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, act))
+            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, act), bot=context.bot, uid=uid)
             return
 
         LAST_AI_OUTPUT[uid] = (txt[:60], ans_raw)
@@ -1422,6 +1500,7 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("📄 Download PDF", callback_data="ai:pdf"), InlineKeyboardButton("🔄 Do Another", callback_data=act)],
                 [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
             ]),
+            bot=context.bot, uid=uid,
         )
         LAST_MENU_MID.pop(uid, None)
         return
@@ -1434,7 +1513,7 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         PENDING_INPUT.pop(uid, None)
         wm = await track_and_send(context.bot, uid, "🛡️ Scanning...", delete_user_msg=msg)
         rep = await eng.scan_scam_url(m.group(1))
-        await safe_edit(wm, rep, user_footer_kb(lang, "ai:scam"))
+        await safe_edit(wm, rep, user_footer_kb(lang, "ai:scam"), bot=context.bot, uid=uid)
         LAST_MENU_MID.pop(uid, None)
         return
 
@@ -1448,16 +1527,16 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if msg.document and (msg.document.file_name or "").lower().endswith(".pdf"):
             res_txt = await asyncio.to_thread(eng._extract_pdf_text, bytes(await (await msg.document.get_file()).download_as_bytearray()))
         if len(res_txt) < 30:
-            await safe_edit(wm, "❌ Valid PDF ya Resume text bhejein.", user_footer_kb(lang, "car:ats"))
+            await safe_edit(wm, "❌ Valid PDF ya Resume text bhejein.", user_footer_kb(lang, "car:ats"), bot=context.bot, uid=uid)
             return
         PENDING_INPUT.pop(uid, None)
         ans_raw, ok_ai, _ = await eng.ask_ai(f"Analyze this resume: give ATS score/100, 5 missing keywords/fixes, and improved summary. {i18n.ai_lang_instruction(lang)}\n\n{res_txt[:4500]}")
         if not ok_ai:
             await notify_owner_error(context.bot, uid, "ATS", ans_raw)
-            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "car:ats"))
+            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "car:ats"), bot=context.bot, uid=uid)
             return
         LAST_AI_OUTPUT[uid] = ("ATS Resume Report", ans_raw)
-        await safe_edit(wm, i18n.format_ai_html(ans_raw)[:3800], InlineKeyboardMarkup([[InlineKeyboardButton("📄 PDF Report", callback_data="ai:pdf"), InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")]]))
+        await safe_edit(wm, i18n.format_ai_html(ans_raw)[:3800], InlineKeyboardMarkup([[InlineKeyboardButton("📄 PDF Report", callback_data="ai:pdf"), InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")]]), bot=context.bot, uid=uid)
         LAST_MENU_MID.pop(uid, None)
         return
 
@@ -1546,7 +1625,7 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await wm.delete(); LAST_MENU_MID.pop(uid, None)
         except Exception as e:
             await notify_owner_error(context.bot, uid, act, str(e))
-            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, act))
+            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, act), bot=context.bot, uid=uid)
         return
 
     if state and state["action"] in ("fl:kb_img", "fl:pass", "fl:scan", "fl:imgconv"):
@@ -1613,6 +1692,12 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     media_url = eng.is_supported_media_url(txt)
     if media_url:
         await send_quality_picker(context.bot, uid, media_url, user_msg=msg)
+        return
+
+    # --- 10. Friendly Guide if Random Text Sent ---
+    if txt:
+        text, mk = build_hub_menu(u)
+        await track_and_send(context.bot, uid, f"👋 Niche buttons se feature chunein ya koi Video Link bhejein:\n\n{text}", mk, delete_user_msg=msg)
 
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -1702,6 +1787,22 @@ async def main():
     if not BOT_TOKEN:
         raise ValueError("BOT_TOKEN zaroori hai!")
 
+    # Bind Web Server FIRST so Render detects open port in <1 second!
+    web_app = web.Application()
+    web_app.router.add_get("/", web_home)
+    web_app.router.add_get("/p/{slug}", web_seo_post)
+    web_app.router.add_get("/c/{uname}", web_channel_page)
+    web_app.router.add_get("/sitemap.xml", web_sitemap)
+    web_app.router.add_get("/robots.txt", web_robots)
+    web_app.router.add_get("/claim/{token}", web_claim_reward)
+
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 10000))
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    logger.info(f"HTTP server live on port {port}")
+
+    # Initialize DB & Discover AI models
     await eng.init_db()
 
     req = HTTPXRequest(connection_pool_size=256, read_timeout=60.0, write_timeout=60.0, connect_timeout=20.0, pool_timeout=60.0)
@@ -1725,19 +1826,6 @@ async def main():
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, message_router))
     app.add_error_handler(global_error_handler)
-
-    web_app = web.Application()
-    web_app.router.add_get("/", web_home)
-    web_app.router.add_get("/p/{slug}", web_seo_post)
-    web_app.router.add_get("/c/{uname}", web_channel_page)
-    web_app.router.add_get("/sitemap.xml", web_sitemap)
-    web_app.router.add_get("/robots.txt", web_robots)
-    web_app.router.add_get("/claim/{token}", web_claim_reward)
-
-    runner = web.AppRunner(web_app)
-    await runner.setup()
-    port = int(os.environ.get("PORT", 10000))
-    await web.TCPSite(runner, "0.0.0.0", port).start()
 
     await app.initialize()
     await app.start()
