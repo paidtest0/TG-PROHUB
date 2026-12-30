@@ -6,24 +6,23 @@ import time
 import base64
 import secrets
 import hashlib
+import asyncio
 import logging
 from io import BytesIO
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, quote
-import asyncio
 import qrcode
 import edge_tts
 from fpdf import FPDF
 from PIL import Image, ImageOps, ImageEnhance
 from pypdf import PdfReader, PdfWriter
-from aiohttp import ClientSession, ClientTimeout
+from aiohttp import web, ClientSession, ClientTimeout
 from pymongo import AsyncMongoClient
 
 logger = logging.getLogger("Engines")
 
-# ================= ENV =================
 MONGO_URI = os.environ.get("MONGO_URI", "").strip().strip('"').strip("'")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 SHORTENER_API = os.environ.get("SHORTENER_API", "").strip()
 SITE_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://your-app.onrender.com").rstrip("/")
@@ -31,16 +30,18 @@ YT_COOKIES = os.environ.get("YT_COOKIES", "").strip()
 FREE_DAILY_CREDITS = int(os.environ.get("FREE_DAILY_CREDITS", "10"))
 COOKIES_PATH = "/tmp/yt_cookies.txt"
 
-GEMINI_FALLBACK_MODELS = [
-    GEMINI_MODEL,
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-4-hydrogen",
-    "gemini-2.5-flash-lite",
+ACTIVE_GEMINI_MODELS = [
+    m for m in [
+        GEMINI_MODEL,
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-2.5-flash-lite",
+    ] if m
 ]
 
-# ================= DB COLLECTIONS & RAM CACHE =================
 CLIENT = None
 DB = None
 USERS_COLL = None
@@ -60,52 +61,81 @@ FORMAT_STORE: dict[str, dict] = {}
 STATS = {"downloads": 0, "cache_hits": 0, "ai_queries": 0, "files_done": 0}
 
 
+async def discover_gemini_models():
+    """Automatically detects which Gemini models are enabled on the user's API key."""
+    global ACTIVE_GEMINI_MODELS
+    if not GEMINI_API_KEY:
+        return
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=8)) as sess:
+            async with sess.get(url) as r:
+                if r.status != 200:
+                    return
+                data = await r.json()
+                found = []
+                for m in data.get("models", []):
+                    methods = m.get("supportedGenerationMethods", [])
+                    name = m.get("name", "").replace("models/", "")
+                    if "generateContent" in methods and any(k in name for k in ("flash", "hydrogen", "lite", "gemma")):
+                        found.append(name)
+                if found:
+                    # Prefer 3.8-flash / 3.5-flash-lite / newest flash first
+                    found.sort(key=lambda x: (0 if "3.8-flash" in x else 1 if "3.5-flash-lite" in x else 2 if "flash" in x else 3))
+                    merged = ([GEMINI_MODEL] if GEMINI_MODEL else []) + found
+                    seen = set()
+                    ACTIVE_GEMINI_MODELS = [x for x in merged if not (x in seen or seen.add(x))][:4]
+                    logger.info(f"Discovered Gemini Models: {ACTIVE_GEMINI_MODELS}")
+    except Exception as e:
+        logger.warning(f"Gemini model discovery skipped: {e}")
+
+
 async def init_db() -> bool:
     global CLIENT, DB, USERS_COLL, CACHE_COLL, SEO_COLL, CHANNELS_COLL, COUPONS_COLL, CLAIMS_COLL, SETTINGS_COLL, ESCROW_COLL, DB_LAST_ERROR
     if YT_COOKIES:
         with open(COOKIES_PATH, "w", encoding="utf-8") as f:
             f.write(YT_COOKIES)
 
+    await discover_gemini_models()
+
     if not MONGO_URI:
         DB_LAST_ERROR = "MONGO_URI Render me set nahi hai."
         return False
 
-    for attempt in range(3):
-        try:
-            CLIENT = AsyncMongoClient(MONGO_URI, serverSelectionTimeoutMS=12000)
-            await CLIENT.admin.command("ping")
-            DB = CLIENT["tg_superhub_pro"]
-            USERS_COLL = DB["users"]
-            CACHE_COLL = DB["media_cache"]
-            SEO_COLL = DB["seo_pages"]
-            CHANNELS_COLL = DB["channels_dir"]
-            COUPONS_COLL = DB["coupons"]
-            CLAIMS_COLL = DB["claims"]
-            SETTINGS_COLL = DB["bot_settings"]
-            ESCROW_COLL = DB["escrows"]
+    try:
+        CLIENT = AsyncMongoClient(MONGO_URI, serverSelectionTimeoutMS=8000, connectTimeoutMS=8000)
+        await CLIENT.admin.command("ping")
+        DB = CLIENT["tg_superhub_pro"]
+        USERS_COLL = DB["users"]
+        CACHE_COLL = DB["media_cache"]
+        SEO_COLL = DB["seo_pages"]
+        CHANNELS_COLL = DB["channels_dir"]
+        COUPONS_COLL = DB["coupons"]
+        CLAIMS_COLL = DB["claims"]
+        SETTINGS_COLL = DB["bot_settings"]
+        ESCROW_COLL = DB["escrows"]
 
-            await USERS_COLL.create_index("user_id", unique=True)
-            await CACHE_COLL.create_index("cache_key", unique=True)
-            await SEO_COLL.create_index("slug", unique=True)
-            await CHANNELS_COLL.create_index("username", unique=True)
-            await COUPONS_COLL.create_index("code", unique=True)
-            await CLAIMS_COLL.create_index("token", unique=True)
-            await ESCROW_COLL.create_index("deal_id", unique=True)
+        await USERS_COLL.create_index("user_id", unique=True)
+        await CACHE_COLL.create_index("cache_key", unique=True)
+        await SEO_COLL.create_index("slug", unique=True)
+        await CHANNELS_COLL.create_index("username", unique=True)
+        await COUPONS_COLL.create_index("code", unique=True)
+        await CLAIMS_COLL.create_index("token", unique=True)
+        await ESCROW_COLL.create_index("deal_id", unique=True)
 
-            if not YT_COOKIES:
-                cdoc = await SETTINGS_COLL.find_one({"_id": "yt_cookies"})
-                if cdoc and cdoc.get("content"):
-                    with open(COOKIES_PATH, "w", encoding="utf-8") as f:
-                        f.write(cdoc["content"])
+        if not YT_COOKIES:
+            cdoc = await SETTINGS_COLL.find_one({"_id": "yt_cookies"})
+            if cdoc and cdoc.get("content"):
+                with open(COOKIES_PATH, "w", encoding="utf-8") as f:
+                    f.write(cdoc["content"])
 
-            DB_LAST_ERROR = ""
-            logger.info("MongoDB Connected & Ping OK!")
-            return True
-        except Exception as e:
-            DB_LAST_ERROR = str(e)
-            logger.warning(f"MongoDB attempt {attempt+1} failed: {e}")
-            await asyncio.sleep(1.5)
-    return False
+        DB_LAST_ERROR = ""
+        logger.info("MongoDB Connected & Ping OK!")
+        return True
+    except Exception as e:
+        DB_LAST_ERROR = str(e)
+        logger.error(f"MongoDB connection failed: {e}")
+        return False
 
 
 async def ensure_db() -> bool:
@@ -114,58 +144,64 @@ async def ensure_db() -> bool:
     return await init_db()
 
 
-async def get_or_create_user(user_id: int, name: str = "", username: str = "", ref_by: int = 0) -> tuple[dict, bool]:
+def get_cached_user(user_id: int, name: str = "") -> dict:
+    """Instant synchronous RAM lookup (<0.1ms) so buttons NEVER lag."""
     today = time.strftime("%Y-%m-%d")
-
-    # Fast RAM hit (<1ms for /start!)
-    if user_id in USER_RAM_CACHE:
-        u = USER_RAM_CACHE[user_id]
-        if u.get("last_reset") == today:
-            return u, False
-
-    if USERS_COLL is None:
-        await ensure_db()
-
-    if USERS_COLL is None:
-        u = USER_RAM_CACHE.get(user_id) or {
-            "user_id": user_id, "name": name, "username": username,
-            "lang": "", "credits": FREE_DAILY_CREDITS, "last_reset": today,
-            "pro_until": 0, "referrals": 0, "total_dl": 0, "discount": 0,
-        }
-        USER_RAM_CACHE[user_id] = u
-        return u, False
-
-    u = await USERS_COLL.find_one({"user_id": user_id})
+    u = USER_RAM_CACHE.get(user_id)
     if not u:
         u = {
-            "user_id": user_id, "name": name, "username": username,
-            "lang": "", "credits": FREE_DAILY_CREDITS, "last_reset": today,
-            "pro_until": 0, "ref_by": ref_by if ref_by != user_id else 0,
-            "referrals": 0, "total_dl": 0, "discount": 0, "joined_at": time.time(),
+            "user_id": user_id, "name": name, "username": "",
+            "lang": "", "clean_chat": True, "credits": FREE_DAILY_CREDITS,
+            "last_reset": today, "pro_until": 0, "referrals": 0, "total_dl": 0, "discount": 0,
         }
-        await USERS_COLL.insert_one(u)
-        if ref_by and ref_by != user_id:
-            await USERS_COLL.update_one({"user_id": ref_by}, {"$inc": {"referrals": 1, "credits": 10}})
-            USER_RAM_CACHE.pop(ref_by, None)
         USER_RAM_CACHE[user_id] = u
-        return u, True
+    return u
 
-    if u.get("last_reset") != today:
-        new_cred = max(u.get("credits", 0), FREE_DAILY_CREDITS)
-        await USERS_COLL.update_one({"user_id": user_id}, {"$set": {"last_reset": today, "credits": new_cred}})
-        u["credits"] = new_cred
-        u["last_reset"] = today
 
-    USER_RAM_CACHE[user_id] = u
-    return u, False
+async def sync_user_from_db(user_id: int, name: str = "", username: str = "", ref_by: int = 0) -> tuple[dict, bool]:
+    today = time.strftime("%Y-%m-%d")
+    if user_id in USER_RAM_CACHE and USER_RAM_CACHE[user_id].get("last_reset") == today and USER_RAM_CACHE[user_id].get("_synced"):
+        return USER_RAM_CACHE[user_id], False
+
+    if USERS_COLL is None:
+        return get_cached_user(user_id, name), False
+
+    try:
+        u = await USERS_COLL.find_one({"user_id": user_id})
+        if not u:
+            u = {
+                "user_id": user_id, "name": name, "username": username,
+                "lang": "", "clean_chat": True, "credits": FREE_DAILY_CREDITS,
+                "last_reset": today, "pro_until": 0, "ref_by": ref_by if ref_by != user_id else 0,
+                "referrals": 0, "total_dl": 0, "discount": 0, "joined_at": time.time(),
+            }
+            await USERS_COLL.insert_one(u)
+            if ref_by and ref_by != user_id:
+                await USERS_COLL.update_one({"user_id": ref_by}, {"$inc": {"referrals": 1, "credits": 10}})
+                USER_RAM_CACHE.pop(ref_by, None)
+            u["_synced"] = True
+            USER_RAM_CACHE[user_id] = u
+            return u, True
+
+        if u.get("last_reset") != today:
+            new_cred = max(u.get("credits", 0), FREE_DAILY_CREDITS)
+            await USERS_COLL.update_one({"user_id": user_id}, {"$set": {"last_reset": today, "credits": new_cred}})
+            u["credits"] = new_cred
+            u["last_reset"] = today
+
+        u["_synced"] = True
+        USER_RAM_CACHE[user_id] = u
+        return u, False
+    except Exception:
+        return get_cached_user(user_id, name), False
 
 
 async def update_user_field(user_id: int, updates: dict, inc: dict | None = None):
-    if user_id in USER_RAM_CACHE:
-        USER_RAM_CACHE[user_id].update(updates)
-        if inc:
-            for k, v in inc.items():
-                USER_RAM_CACHE[user_id][k] = USER_RAM_CACHE[user_id].get(k, 0) + v
+    u = get_cached_user(user_id)
+    u.update(updates)
+    if inc:
+        for k, v in inc.items():
+            u[k] = u.get(k, 0) + v
     if USERS_COLL is not None:
         op = {}
         if updates:
@@ -173,7 +209,10 @@ async def update_user_field(user_id: int, updates: dict, inc: dict | None = None
         if inc:
             op["$inc"] = inc
         if op:
-            await USERS_COLL.update_one({"user_id": user_id}, op, upsert=True)
+            try:
+                await USERS_COLL.update_one({"user_id": user_id}, op, upsert=True)
+            except Exception:
+                pass
 
 
 def is_pro(user: dict, owner_id: int) -> bool:
@@ -183,7 +222,7 @@ def is_pro(user: dict, owner_id: int) -> bool:
 async def consume_credit(user_id: int, owner_id: int, amount: int = 1) -> tuple[bool, int]:
     if user_id == owner_id:
         return True, 999
-    u, _ = await get_or_create_user(user_id)
+    u, _ = await sync_user_from_db(user_id)
     if is_pro(u, owner_id):
         return True, 999
     if u.get("credits", 0) < amount:
@@ -192,7 +231,7 @@ async def consume_credit(user_id: int, owner_id: int, amount: int = 1) -> tuple[
     return True, u["credits"]
 
 
-# ================= URL & MEDIA FORMAT INSPECTOR =================
+# ================= URL & MEDIA ENGINE =================
 
 def normalize_url(url: str) -> str:
     try:
@@ -226,7 +265,7 @@ def is_supported_media_url(text: str) -> str | None:
 
 
 def build_ytdlp_base_args(url: str) -> list[str]:
-    args = ["--no-playlist", "--no-warnings", "--socket-timeout", "15"]
+    args = ["--no-playlist", "--no-warnings", "--socket-timeout", "12"]
     if os.path.exists(COOKIES_PATH):
         args.extend(["--cookies", COOKIES_PATH])
     elif "youtube.com" in url.lower() or "youtu.be" in url.lower():
@@ -235,11 +274,10 @@ def build_ytdlp_base_args(url: str) -> list[str]:
 
 
 async def inspect_available_qualities(url: str) -> tuple[dict | None, str]:
-    """Extracts REAL available heights & file sizes so user picks exact quality."""
     cmd = ["yt-dlp", "--dump-single-json"] + build_ytdlp_base_args(url) + [url]
     proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=28)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=22)
     except asyncio.TimeoutError:
         proc.kill()
         return None, "Timeout"
@@ -255,35 +293,25 @@ async def inspect_available_qualities(url: str) -> tuple[dict | None, str]:
     except Exception:
         return None, "JSON error"
 
-    title = info.get("title") or "Media Video"
-    thumb = info.get("thumbnail") or ""
-    dur = info.get("duration") or 0
-    formats = info.get("formats") or []
-
-    # Collect unique heights (1080, 720, 480, 360, 240)
     height_map: dict[int, dict] = {}
-    for f in formats:
-        vcodec = f.get("vcodec", "none")
-        h = f.get("height")
-        if vcodec == "none" or not h or h < 144:
+    for f in (info.get("formats") or []):
+        if f.get("vcodec", "none") == "none":
             continue
-        # Bucket odd heights cleanly
+        h = f.get("height")
+        if not h or h < 144:
+            continue
         bucket = min([144, 240, 360, 480, 720, 1080, 1440, 2160], key=lambda x: abs(x - h))
         fsize = f.get("filesize") or f.get("filesize_approx") or 0
         has_audio = f.get("acodec", "none") != "none"
         cur = height_map.get(bucket)
-        # Prefer progressive mp4 (has audio) or highest filesize info
         if not cur or (has_audio and not cur["has_audio"]) or (fsize > 0 and cur["size"] == 0):
             height_map[bucket] = {
-                "height": bucket,
-                "format_id": f.get("format_id"),
-                "size": fsize,
-                "has_audio": has_audio,
+                "height": bucket, "size": fsize, "has_audio": has_audio,
                 "url": f.get("url") if has_audio else None,
             }
 
     choices = sorted(height_map.values(), key=lambda x: x["height"], reverse=True)[:5]
-    return {"title": title, "thumb": thumb, "dur": dur, "choices": choices, "raw_url": info.get("url")}, "ok"
+    return {"title": info.get("title") or "Media Video", "thumb": info.get("thumbnail") or "", "dur": info.get("duration") or 0, "choices": choices}, "ok"
 
 
 async def download_exact_quality(url: str, height: int | None, is_mp3: bool, out_prefix: str) -> tuple[str | None, str]:
@@ -291,18 +319,14 @@ async def download_exact_quality(url: str, height: int | None, is_mp3: bool, out
     if is_mp3:
         cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "128K"])
     elif height:
-        cmd.extend([
-            "-f",
-            f"bestvideo[height<={height}][filesize<44M]+bestaudio/best[height<={height}][filesize<48M]/best[height<={height}]",
-            "--merge-output-format", "mp4",
-        ])
+        cmd.extend(["-f", f"bestvideo[height<={height}][filesize<44M]+bestaudio/best[height<={height}][filesize<48M]/best[height<={height}]", "--merge-output-format", "mp4"])
     else:
         cmd.extend(["-f", "b[filesize<48M][ext=mp4]/b[ext=mp4]/b", "--merge-output-format", "mp4"])
 
     cmd.append(url)
     proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        _, err = await asyncio.wait_for(proc.communicate(), timeout=90)
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=85)
     except asyncio.TimeoutError:
         proc.kill()
         return None, "Timeout"
@@ -327,13 +351,13 @@ async def search_music_tracks(query_str: str) -> list[dict]:
         else [f"scsearch5:{query_str}", f"ytsearch5:{query_str}"]
     )
     for target in search_targets:
-        cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", "--socket-timeout", "15"]
+        cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", "--socket-timeout", "12"]
         if os.path.exists(COOKIES_PATH):
             cmd.extend(["--cookies", COOKIES_PATH])
         cmd.append(target)
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=18)
             if proc.returncode == 0 and out:
                 data = json.loads(out.decode(errors="ignore"))
                 results = []
@@ -350,20 +374,41 @@ async def search_music_tracks(query_str: str) -> list[dict]:
     return []
 
 
-# ================= AI ENGINE (CHAT MEMORY + MULTIMODAL + GROQ FALLBACK) =================
+async def video_bytes_to_mp3(video_bytes: bytes) -> bytes | None:
+    uid = secrets.token_hex(6)
+    in_p, out_p = f"/tmp/v2a_{uid}.mp4", f"/tmp/v2a_{uid}.mp3"
+    try:
+        with open(in_p, "wb") as f:
+            f.write(video_bytes)
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", in_p, "-vn", "-ab", "128k", out_p,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=45)
+        if os.path.exists(out_p) and os.path.getsize(out_p) > 0:
+            with open(out_p, "rb") as f:
+                return f.read()
+    except Exception:
+        pass
+    finally:
+        for p in (in_p, out_p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+    return None
+
+
+# ================= AI ENGINE (FAST 12s TIMEOUT + AUTO MODEL DISCOVERY + GROQ) =================
 
 async def ask_ai(prompt: str, image_bytes: bytes | None = None, history: list[dict] | None = None, system_hint: str = "") -> tuple[str, bool, str]:
     errors_log = []
 
-    # 1. Gemini API
     if GEMINI_API_KEY:
-        seen = set()
-        models = [m for m in GEMINI_FALLBACK_MODELS if m and not (m in seen or seen.add(m))]
-
         contents = []
         if system_hint:
-            contents.append({"role": "user", "parts": [{"text": f"[System Instruction: {system_hint}]"}]})
-            contents.append({"role": "model", "parts": [{"text": "Understood."}]})
+            contents.append({"role": "user", "parts": [{"text": f"[Instruction: {system_hint}]"}]})
+            contents.append({"role": "model", "parts": [{"text": "OK."}]})
         if history:
             for h_item in history[-6:]:
                 contents.append({"role": h_item["role"], "parts": [{"text": h_item["text"]}]})
@@ -373,11 +418,15 @@ async def ask_ai(prompt: str, image_bytes: bytes | None = None, history: list[di
             cur_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(image_bytes).decode()}})
         contents.append({"role": "user", "parts": cur_parts})
 
-        async with ClientSession(timeout=ClientTimeout(total=30)) as sess:
-            for model_name in models:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+        async with ClientSession(timeout=ClientTimeout(total=15)) as sess:
+            for model_name in ACTIVE_GEMINI_MODELS[:3]:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
                 try:
-                    async with sess.post(url, json={"contents": contents}) as resp:
+                    async with sess.post(
+                        url,
+                        headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                        json={"contents": contents},
+                    ) as resp:
                         body = await resp.json(content_type=None)
                         if resp.status == 200:
                             try:
@@ -388,25 +437,22 @@ async def ask_ai(prompt: str, image_bytes: bytes | None = None, history: list[di
                                 errors_log.append(f"{model_name}: Empty reply")
                         else:
                             emsg = body.get("error", {}).get("message", f"HTTP {resp.status}")
-                            errors_log.append(f"{model_name}: {emsg[:75]}")
+                            errors_log.append(f"{model_name}: {emsg[:70]}")
                             if "API_KEY_INVALID" in str(body) or "API key not valid" in emsg:
                                 break
                 except Exception as e:
-                    errors_log.append(f"{model_name}: {str(e)[:50]}")
+                    errors_log.append(f"{model_name}: {str(e)[:45]}")
 
-    # 2. Groq Free API Fallback
     if GROQ_API_KEY and image_bytes is None:
         msgs = []
         if system_hint:
             msgs.append({"role": "system", "content": system_hint})
         if history:
             for h_item in history[-6:]:
-                role = "assistant" if h_item["role"] == "model" else "user"
-                msgs.append({"role": role, "content": h_item["text"]})
+                msgs.append({"role": "assistant" if h_item["role"] == "model" else "user", "content": h_item["text"]})
         msgs.append({"role": "user", "content": prompt})
-
         try:
-            async with ClientSession(timeout=ClientTimeout(total=25)) as sess:
+            async with ClientSession(timeout=ClientTimeout(total=15)) as sess:
                 async with sess.post(
                     "https://api.groq.com/openai/v1/chat/completions",
                     headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
@@ -414,15 +460,14 @@ async def ask_ai(prompt: str, image_bytes: bytes | None = None, history: list[di
                 ) as resp:
                     data = await resp.json(content_type=None)
                     if resp.status == 200:
-                        txt = data["choices"][0]["message"]["content"]
                         STATS["ai_queries"] += 1
-                        return txt, True, "Groq (Llama 3.3)"
+                        return data["choices"][0]["message"]["content"], True, "Groq (Llama 3.3)"
                     errors_log.append(f"Groq: {data.get('error', {}).get('message', resp.status)}")
         except Exception as e:
-            errors_log.append(f"Groq: {str(e)[:50]}")
+            errors_log.append(f"Groq: {str(e)[:45]}")
 
     if not GEMINI_API_KEY and not GROQ_API_KEY:
-        return "NO_KEYS", False, "None"
+        return "NO_KEYS: GEMINI_API_KEY ya GROQ_API_KEY Render me add karein.", False, "None"
     return "\n".join(errors_log[:3]), False, "Failed"
 
 
@@ -431,11 +476,11 @@ async def publish_seo_page(title: str, body_text: str, category: str = "Knowledg
         return None
     slug_base = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50] or "post"
     slug = f"{slug_base}-{int(time.time()) % 10000}"
-    await SEO_COLL.insert_one({
-        "slug": slug, "title": title[:120], "body": body_text[:6500],
-        "category": category, "ts": time.time(),
-    })
-    return f"{SITE_URL}/p/{slug}"
+    try:
+        await SEO_COLL.insert_one({"slug": slug, "title": title[:120], "body": body_text[:6500], "category": category, "ts": time.time()})
+        return f"{SITE_URL}/p/{slug}"
+    except Exception:
+        return None
 
 
 async def scan_scam_url(url: str) -> str:
@@ -443,17 +488,16 @@ async def scan_scam_url(url: str) -> str:
     domain = parsed.netloc.lower()
     final_url, status_code, ssl_ok, warnings = url, 0, url.startswith("https://"), []
     try:
-        async with ClientSession(timeout=ClientTimeout(total=10)) as sess:
+        async with ClientSession(timeout=ClientTimeout(total=8)) as sess:
             async with sess.get(url, allow_redirects=True) as r:
-                status_code = r.status
-                final_url = str(r.url)
+                status_code, final_url = r.status, str(r.url)
                 if not final_url.startswith("https://"):
                     ssl_ok = False
     except Exception as e:
-        warnings.append(f"Site unreachable ({str(e)[:35]})")
+        warnings.append(f"Unreachable ({str(e)[:35]})")
 
     if not ssl_ok:
-        warnings.append("No HTTPS Security (SSL missing)")
+        warnings.append("No HTTPS Security")
     if any(x in domain for x in ("xyz", "top", "click", "tk", "ml", "gq", "free", "offer", "bonus", "kyc")):
         warnings.append("High-Risk Scam TLD/Keyword")
     if final_url != url:
@@ -463,16 +507,14 @@ async def scan_scam_url(url: str) -> str:
 
     verdict = "🟢 LIKELY SAFE" if not warnings else ("🔴 HIGH SCAM RISK!" if len(warnings) >= 2 else "🟡 SUSPICIOUS LINK")
     return (
-        f"🛡️ <b>SCAM X-RAY REPORT</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"• <b>Verdict:</b> {verdict}\n"
-        f"• <b>Domain:</b> <code>{html.escape(domain)}</code>\n"
+        f"🛡️ <b>SCAM X-RAY REPORT</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Verdict:</b> {verdict}\n• <b>Domain:</b> <code>{html.escape(domain)}</code>\n"
         f"• <b>SSL:</b> {'✅ Secure' if ssl_ok else '❌ Unsafe'} | HTTP: <code>{status_code}</code>\n"
-        f"• <b>Findings:</b>\n" + ("\n".join(f"  ⚠️ {html.escape(w)}" for w in warnings) if warnings else "  ✅ No obvious threats found.")
+        f"• <b>Findings:</b>\n" + ("\n".join(f"  ⚠️ {html.escape(w)}" for w in warnings) if warnings else "  ✅ No threats detected.")
     )
 
 
-# ================= SMART FILE, VOICE, QR & PDF TOOLS =================
+# ================= 10 UTILITY FILE TOOLS =================
 
 def _compress_to_target_kb(img_bytes: bytes, target_kb: int) -> bytes:
     img = Image.open(BytesIO(img_bytes))
@@ -521,30 +563,56 @@ def _make_camscan_pdf(img_bytes: bytes) -> bytes:
 
 
 def _merge_items_to_pdf(items: list[tuple[str, bytes]]) -> bytes:
-    """items: list of ('img'|'pdf', raw_bytes)"""
     writer = PdfWriter()
     for kind, raw in items:
         if kind == "pdf":
-            reader = PdfReader(BytesIO(raw))
-            for page in reader.pages:
+            for page in PdfReader(BytesIO(raw)).pages:
                 writer.add_page(page)
         else:
-            img = Image.open(BytesIO(raw)).convert("RGB")
             buf = BytesIO()
-            img.save(buf, format="PDF", resolution=150.0)
+            Image.open(BytesIO(raw)).convert("RGB").save(buf, format="PDF", resolution=150.0)
             buf.seek(0)
-            reader = PdfReader(buf)
-            for page in reader.pages:
+            for page in PdfReader(buf).pages:
                 writer.add_page(page)
     out = BytesIO()
     writer.write(out)
     return out.getvalue()
 
 
+def _split_pdf_pages(pdf_bytes: bytes, start_p: int, end_p: int) -> bytes:
+    reader = PdfReader(BytesIO(pdf_bytes))
+    writer = PdfWriter()
+    s = max(1, start_p) - 1
+    e = min(len(reader.pages), end_p)
+    for i in range(s, e):
+        writer.add_page(reader.pages[i])
+    out = BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def _lock_pdf(pdf_bytes: bytes, password: str) -> bytes:
+    reader = PdfReader(BytesIO(pdf_bytes))
+    writer = PdfWriter()
+    for p in reader.pages:
+        writer.add_page(p)
+    writer.encrypt(password)
+    out = BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def _convert_img_to_jpg_and_pdf(img_bytes: bytes) -> tuple[bytes, bytes]:
+    img = Image.open(BytesIO(img_bytes)).convert("RGB")
+    jpg_b, pdf_b = BytesIO(), BytesIO()
+    img.save(jpg_b, format="JPEG", quality=92)
+    img.save(pdf_b, format="PDF", resolution=150.0)
+    return jpg_b.getvalue(), pdf_b.getvalue()
+
+
 def _make_qr_png(text: str) -> bytes:
-    img = qrcode.make(text)
     buf = BytesIO()
-    img.save(buf, format="PNG")
+    qrcode.make(text).save(buf, format="PNG")
     return buf.getvalue()
 
 
@@ -552,47 +620,35 @@ def _make_clean_text_pdf(title: str, body: str) -> bytes:
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
-
     deva_font = "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf"
     dejavu_font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-    has_deva = bool(re.search(r"[\u0900-\u097F]", title + body))
-
     clean_body = re.sub(r"[*_`#]", "", body)
-    if has_deva and os.path.exists(deva_font):
+
+    if re.search(r"[\u0900-\u097F]", title + body) and os.path.exists(deva_font):
         pdf.add_font("Deva", "", deva_font)
-        pdf.set_font("Deva", size=14)
-        pdf.multi_cell(0, 8, title)
-        pdf.ln(4)
-        pdf.set_font("Deva", size=11)
-        pdf.multi_cell(0, 7, clean_body)
+        pdf.set_font("Deva", size=14); pdf.multi_cell(0, 8, title); pdf.ln(4)
+        pdf.set_font("Deva", size=11); pdf.multi_cell(0, 7, clean_body)
     elif os.path.exists(dejavu_font):
         pdf.add_font("DV", "", dejavu_font)
-        pdf.set_font("DV", size=14)
-        pdf.multi_cell(0, 8, title)
-        pdf.ln(4)
-        pdf.set_font("DV", size=11)
-        pdf.multi_cell(0, 7, clean_body)
+        pdf.set_font("DV", size=14); pdf.multi_cell(0, 8, title); pdf.ln(4)
+        pdf.set_font("DV", size=11); pdf.multi_cell(0, 7, clean_body)
     else:
         pdf.set_font("Helvetica", style="B", size=14)
-        pdf.multi_cell(0, 8, title.encode("latin-1", "replace").decode("latin-1"))
-        pdf.ln(4)
+        pdf.multi_cell(0, 8, title.encode("latin-1", "replace").decode("latin-1")); pdf.ln(4)
         pdf.set_font("Helvetica", size=11)
         pdf.multi_cell(0, 7, clean_body.encode("latin-1", "replace").decode("latin-1"))
-
     return bytes(pdf.output())
 
 
 def _extract_pdf_text(pdf_bytes: bytes) -> str:
-    reader = PdfReader(BytesIO(pdf_bytes))
-    return "\n".join(p.extract_text() or "" for p in reader.pages[:8])[:8000]
+    return "\n".join(p.extract_text() or "" for p in PdfReader(BytesIO(pdf_bytes)).pages[:8])[:8000]
 
 
 async def make_tts_voice(text: str, lang: str) -> bytes:
     voice = "hi-IN-SwaraNeural" if lang in ("hindi", "hinglish", "marathi") else "en-IN-NeerjaNeural"
     out_path = f"/tmp/tts_{secrets.token_hex(6)}.mp3"
     try:
-        comm = edge_tts.Communicate(text[:1500], voice)
-        await comm.save(out_path)
+        await edge_tts.Communicate(text[:1500], voice).save(out_path)
         with open(out_path, "rb") as f:
             return f.read()
     finally:
@@ -608,10 +664,9 @@ async def create_shortener_reward_link(user_id: int) -> str | None:
     token = secrets.token_urlsafe(8)
     await CLAIMS_COLL.insert_one({"token": token, "user_id": user_id, "used": False, "ts": time.time()})
     claim_url = f"{SITE_URL}/claim/{token}"
-    api_call = SHORTENER_API.replace("{url}", quote(claim_url, safe=""))
     try:
-        async with ClientSession(timeout=ClientTimeout(total=10)) as sess:
-            async with sess.get(api_call) as r:
+        async with ClientSession(timeout=ClientTimeout(total=8)) as sess:
+            async with sess.get(SHORTENER_API.replace("{url}", quote(claim_url, safe=""))) as r:
                 data = await r.json(content_type=None)
                 return data.get("shortenedUrl") or data.get("short_url") or data.get("link") or claim_url
     except Exception:
