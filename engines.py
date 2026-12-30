@@ -316,10 +316,12 @@ def is_supported_media_url(text: str) -> str | None:
     return url if any(d in url.lower() for d in domains) else None
 
 
-def build_ytdlp_base_args(use_impersonate: bool = False) -> list[str]:
+def build_ytdlp_base_args(url: str, use_impersonate: bool = False) -> list[str]:
     args = ["--no-playlist", "--no-warnings", "--socket-timeout", "15", "--geo-bypass"]
     if os.path.exists(COOKIES_PATH):
         args.extend(["--cookies", COOKIES_PATH])
+    elif "youtube.com" in url.lower() or "youtu.be" in url.lower():
+        args.extend(["--remote-components", "ejs:github"])
     if use_impersonate:
         args.extend(["--impersonate", "chrome"])
     return args
@@ -327,13 +329,12 @@ def build_ytdlp_base_args(use_impersonate: bool = False) -> list[str]:
 
 async def fetch_fallback_direct_media(url: str) -> dict | None:
     """
-    Zero-Error Public API Fallback for X/Twitter, TikTok, Instagram, and Pinterest!
-    Returns {"title": str, "video_url": str, "audio_url": str, "image_url": str, "thumb": str}
+    Zero-Error Public Extractor Fallback for X/Twitter, TikTok, Facebook, Instagram, and Pinterest!
     """
     low = url.lower()
     try:
         async with ClientSession(timeout=ClientTimeout(total=12)) as sess:
-            # 1. X / Twitter via fxtwitter API (Ultra fast, 0 auth!)
+            # 1. X / Twitter via fxtwitter API
             m_tw = re.search(r"(?:x\.com|twitter\.com)/([^/]+)/status/(\d+)", url, re.IGNORECASE)
             if m_tw:
                 api_u = f"https://api.fxtwitter.com/{m_tw.group(1)}/status/{m_tw.group(2)}"
@@ -345,16 +346,9 @@ async def fetch_fallback_direct_media(url: str) -> dict | None:
                         vids = media.get("videos") or []
                         pics = media.get("photos") or []
                         if vids:
-                            return {
-                                "title": tw.get("text", "X Video")[:75],
-                                "video_url": vids[0].get("url"),
-                                "thumb": vids[0].get("thumbnail_url", ""),
-                            }
+                            return {"title": tw.get("text", "X Video")[:75], "video_url": vids[0].get("url"), "thumb": vids[0].get("thumbnail_url", "")}
                         if pics:
-                            return {
-                                "title": tw.get("text", "X Photo")[:75],
-                                "image_url": pics[0].get("url"),
-                            }
+                            return {"title": tw.get("text", "X Photo")[:75], "image_url": pics[0].get("url")}
 
             # 2. TikTok via tikwm API (No Watermark HD!)
             if "tiktok.com" in low:
@@ -363,15 +357,37 @@ async def fetch_fallback_direct_media(url: str) -> dict | None:
                         data = await r.json(content_type=None)
                         d = data.get("data") or {}
                         if d.get("play"):
-                            return {
-                                "title": d.get("title") or "TikTok Video",
-                                "video_url": d.get("hdplay") or d.get("play"),
-                                "audio_url": d.get("music") or "",
-                                "thumb": d.get("cover") or "",
-                            }
+                            return {"title": d.get("title") or "TikTok Video", "video_url": d.get("hdplay") or d.get("play"), "audio_url": d.get("music") or "", "thumb": d.get("cover") or ""}
 
-            # 3. Instagram / Pinterest / Threads mobile OG fallback
-            if any(k in low for k in ("instagram.com", "pinterest.com", "pin.it", "threads.")):
+            # 3. Facebook Direct HD/SD Extractor
+            if any(k in low for k in ("facebook.com", "fb.watch", "fb.com")):
+                fb_headers = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                    "Sec-Fetch-Mode": "navigate",
+                    "Sec-Fetch-Site": "none",
+                }
+                async with sess.get(url, headers=fb_headers, allow_redirects=True) as r:
+                    if r.status == 200:
+                        html_body = await r.text(errors="ignore")
+                        mt = re.search(r'<title>([^<]+)</title>', html_body)
+                        fb_title = html.unescape(mt.group(1))[:75] if mt else "Facebook Video"
+                        for key in ("browser_native_hd_url", "playable_url_quality_hd", "browser_native_sd_url", "playable_url"):
+                            m_fb = re.search(rf'"{key}"\s*:\s*"([^"]+)"', html_body)
+                            if m_fb:
+                                try:
+                                    v_u = json.loads(f'"{m_fb.group(1)}"')
+                                    if v_u.startswith("http"):
+                                        return {"title": fb_title, "video_url": v_u, "thumb": ""}
+                                except Exception:
+                                    pass
+                        mv = re.search(r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']', html_body)
+                        if mv:
+                            return {"title": fb_title, "video_url": html.unescape(mv.group(1)), "thumb": ""}
+
+            # 4. Instagram / Pinterest / Threads mobile OG fallback
+            if any(k in low for k in ("instagram.com", "instagr.am", "pinterest.com", "pin.it", "threads.")):
                 headers = {
                     "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
                 }
@@ -394,12 +410,11 @@ async def fetch_fallback_direct_media(url: str) -> dict | None:
 
 
 async def inspect_available_qualities(url: str) -> tuple[dict | None, str]:
-    # Try standard yt-dlp first, then impersonate chrome
     for use_imp in (False, True):
-        cmd = ["yt-dlp", "--dump-single-json"] + build_ytdlp_base_args(use_imp) + [url]
+        cmd = ["yt-dlp", "--dump-single-json"] + build_ytdlp_base_args(url, use_imp) + [url]
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=22)
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=22)
         except asyncio.TimeoutError:
             proc.kill()
             continue
@@ -434,12 +449,9 @@ async def inspect_available_qualities(url: str) -> tuple[dict | None, str]:
             except Exception:
                 pass
 
-    # Fallback API (X, TikTok, Insta, Pinterest)
     fb = await fetch_fallback_direct_media(url)
     if fb and (fb.get("video_url") or fb.get("image_url")):
-        choices = []
-        if fb.get("video_url"):
-            choices.append({"height": 720, "size": 0, "has_audio": True, "url": fb["video_url"]})
+        choices = [{"height": 720, "size": 0, "has_audio": True, "url": fb["video_url"]}] if fb.get("video_url") else []
         return {
             "title": fb.get("title") or "Media",
             "thumb": fb.get("thumb") or fb.get("image_url") or "",
@@ -452,15 +464,31 @@ async def inspect_available_qualities(url: str) -> tuple[dict | None, str]:
 
 
 async def download_with_progress(url: str, height: int | None, is_mp3: bool, out_prefix: str, progress_cb=None) -> tuple[str | None, str]:
-    """Downloads with real-time stdout percentage/speed parsing and automatic impersonation retry."""
-    for use_imp in (False, True):
-        cmd = ["yt-dlp", "--newline", "--progress", "--max-filesize", "48M", "-o", f"{out_prefix}.%(ext)s"] + build_ytdlp_base_args(use_imp)
+    """
+    Uses bv* + filesize?< (properly handles formats with unknown filesize on Facebook/Insta/X!)
+    and streams live percentage/speed/ETA updates.
+    """
+    attempts = [
+        (False, None),       # Attempt 1: requested height with bv* + filesize?<
+        (True, "bv*+ba/b"),  # Attempt 2: chrome impersonate + flexible best combined fallback
+    ]
+    last_err = "Download failed"
+
+    for use_imp, override_fmt in attempts:
+        cmd = ["yt-dlp", "--newline", "--progress", "--max-filesize", "48M", "-o", f"{out_prefix}.%(ext)s"] + build_ytdlp_base_args(url, use_imp)
+
         if is_mp3:
             cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "128K"])
+        elif override_fmt:
+            cmd.extend(["-f", override_fmt, "--merge-output-format", "mp4"])
         elif height:
-            cmd.extend(["-f", f"bestvideo[height<={height}][filesize<44M]+bestaudio/best[height<={height}][filesize<48M]/best[height<={height}]", "--merge-output-format", "mp4"])
+            cmd.extend([
+                "-f",
+                f"bv*[height<={height}][filesize?<45M]+ba[filesize?<45M]/b[height<={height}][filesize?<48M]/bv*[height<={height}]+ba/bv*+ba/b",
+                "--merge-output-format", "mp4",
+            ])
         else:
-            cmd.extend(["-f", "b[filesize<48M][ext=mp4]/b[ext=mp4]/b", "--merge-output-format", "mp4"])
+            cmd.extend(["-f", "bv*[filesize?<45M]+ba[filesize?<45M]/b[filesize?<48M]/bv*+ba/b", "--merge-output-format", "mp4"])
 
         cmd.append(url)
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
@@ -479,36 +507,31 @@ async def download_with_progress(url: str, height: int | None, is_mp3: bool, out
                     line = line_b.decode(errors="ignore").strip()
                     if line:
                         last_lines.append(line)
-                        if len(last_lines) > 10:
+                        if len(last_lines) > 8:
                             last_lines.pop(0)
                     m = dl_regex.search(line)
                     if m and progress_cb and (time.time() - last_cb_time >= 1.4):
                         last_cb_time = time.time()
-                        pct = float(m.group(1))
-                        sz = m.group(2) or ""
-                        spd = m.group(3) or "Fast"
-                        eta = m.group(4) or "00:02"
-                        await progress_cb(pct, sz, spd, eta)
+                        await progress_cb(float(m.group(1)), m.group(2) or "", m.group(3) or "Fast", m.group(4) or "00:02")
 
             await asyncio.wait_for(_read_stream(), timeout=85)
             await proc.wait()
         except asyncio.TimeoutError:
             proc.kill()
-            return None, "TIMEOUT"
+            last_err = "TIMEOUT"
+            continue
 
         for fn in os.listdir("/tmp"):
             full = os.path.join("/tmp", fn)
             if full.startswith(out_prefix) and os.path.getsize(full) > 0:
                 return full, "ok"
 
-        joined = "\n".join(last_lines)
+        joined = " | ".join(last_lines)
+        last_err = joined[-180:] if joined else "Unknown yt-dlp error"
         if "Sign in to confirm" in joined or "confirm you" in joined:
             return None, "YT_BOT_CHECK"
-        if "File is larger" in joined or "max-filesize" in joined:
-            return None, "TOO_LARGE"
-        # Otherwise retry once with chrome impersonation
 
-    return None, "FALLBACK_NEEDED"
+    return None, last_err
 
 
 async def search_music_tracks(query_str: str) -> list[dict]:
