@@ -15,7 +15,7 @@ import edge_tts
 from fpdf import FPDF
 from PIL import Image, ImageOps, ImageEnhance
 from pypdf import PdfReader, PdfWriter
-from aiohttp import web, ClientSession, ClientTimeout
+from aiohttp import ClientSession, ClientTimeout
 from pymongo import AsyncMongoClient
 
 logger = logging.getLogger("Engines")
@@ -33,14 +33,23 @@ COOKIES_PATH = "/tmp/yt_cookies.txt"
 ACTIVE_GEMINI_MODELS = [
     m for m in [
         GEMINI_MODEL,
-        "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
-        "gemini-3.5-flash",
+        "gemini-3.8-flash",
         "gemini-3.1-flash-lite",
         "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-helium",
         "gemini-2.5-flash-lite",
     ] if m
 ]
+
+ACTIVE_GROQ_MODELS = [
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+]
+
+AI_DISCOVERED = False
 
 CLIENT = None
 DB = None
@@ -61,33 +70,60 @@ FORMAT_STORE: dict[str, dict] = {}
 STATS = {"downloads": 0, "cache_hits": 0, "ai_queries": 0, "files_done": 0}
 
 
-async def discover_gemini_models():
-    """Automatically detects which Gemini models are enabled on the user's API key."""
-    global ACTIVE_GEMINI_MODELS
-    if not GEMINI_API_KEY:
-        return
-    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
-    try:
-        async with ClientSession(timeout=ClientTimeout(total=8)) as sess:
-            async with sess.get(url) as r:
-                if r.status != 200:
-                    return
-                data = await r.json()
-                found = []
-                for m in data.get("models", []):
-                    methods = m.get("supportedGenerationMethods", [])
-                    name = m.get("name", "").replace("models/", "")
-                    if "generateContent" in methods and any(k in name for k in ("flash", "hydrogen", "lite", "gemma")):
-                        found.append(name)
-                if found:
-                    # Prefer 3.8-flash / 3.5-flash-lite / newest flash first
-                    found.sort(key=lambda x: (0 if "3.8-flash" in x else 1 if "3.5-flash-lite" in x else 2 if "flash" in x else 3))
-                    merged = ([GEMINI_MODEL] if GEMINI_MODEL else []) + found
-                    seen = set()
-                    ACTIVE_GEMINI_MODELS = [x for x in merged if not (x in seen or seen.add(x))][:4]
-                    logger.info(f"Discovered Gemini Models: {ACTIVE_GEMINI_MODELS}")
-    except Exception as e:
-        logger.warning(f"Gemini model discovery skipped: {e}")
+async def discover_ai_models():
+    """Discovers live text-capable Gemini & Groq models for the configured API keys."""
+    global ACTIVE_GEMINI_MODELS, ACTIVE_GROQ_MODELS, AI_DISCOVERED
+    AI_DISCOVERED = True
+
+    if GEMINI_API_KEY:
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=8)) as sess:
+                async with sess.get(
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    headers={"x-goog-api-key": GEMINI_API_KEY},
+                ) as r:
+                    if r.status == 200:
+                        data = await r.json()
+                        valid = []
+                        skip_words = ("image", "tts", "live", "robotics", "embedding", "aqa", "lyria", "veo", "imagen", "2.5-flash-preview", "2.0-flash-exp")
+                        for m in data.get("models", []):
+                            methods = m.get("supportedGenerationMethods", [])
+                            name = m.get("name", "").replace("models/", "")
+                            if "generateContent" in methods and not any(sw in name.lower() for sw in skip_words):
+                                if any(k in name.lower() for k in ("flash", "lite", "hydrogen", "neon", "helium")):
+                                    valid.append(name)
+                        if valid:
+                            def _rank(n: str) -> int:
+                                if "3.5-flash-lite" in n: return 0
+                                if "3.8-flash" in n: return 1
+                                if "hydrogen" in n: return 2
+                                if "3.1-flash-lite" in n: return 3
+                                if "2.5-flash-lite" in n: return 4
+                                return 5
+                            valid.sort(key=_rank)
+                            merged = ([GEMINI_MODEL] if GEMINI_MODEL else []) + valid
+                            seen = set()
+                            ACTIVE_GEMINI_MODELS = [x for x in merged if not (x in seen or seen.add(x))][:6]
+                            logger.info(f"Discovered Gemini models: {ACTIVE_GEMINI_MODELS}")
+        except Exception as e:
+            logger.warning(f"Gemini discovery note: {e}")
+
+    if GROQ_API_KEY:
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=8)) as sess:
+                async with sess.get(
+                    "https://api.groq.com/openai/v1/models",
+                    headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                ) as r:
+                    if r.status == 200:
+                        data = await r.json()
+                        ids = [m["id"] for m in data.get("data", []) if not any(x in m["id"] for x in ("whisper", "guard", "orpheus"))]
+                        if ids:
+                            preferred = [m for m in ACTIVE_GROQ_MODELS if m in ids]
+                            ACTIVE_GROQ_MODELS = preferred + [m for m in ids if m not in preferred][:3]
+                            logger.info(f"Discovered Groq models: {ACTIVE_GROQ_MODELS}")
+        except Exception as e:
+            logger.warning(f"Groq discovery note: {e}")
 
 
 async def init_db() -> bool:
@@ -96,7 +132,7 @@ async def init_db() -> bool:
         with open(COOKIES_PATH, "w", encoding="utf-8") as f:
             f.write(YT_COOKIES)
 
-    await discover_gemini_models()
+    await discover_ai_models()
 
     if not MONGO_URI:
         DB_LAST_ERROR = "MONGO_URI Render me set nahi hai."
@@ -145,13 +181,12 @@ async def ensure_db() -> bool:
 
 
 def get_cached_user(user_id: int, name: str = "") -> dict:
-    """Instant synchronous RAM lookup (<0.1ms) so buttons NEVER lag."""
     today = time.strftime("%Y-%m-%d")
     u = USER_RAM_CACHE.get(user_id)
     if not u:
         u = {
             "user_id": user_id, "name": name, "username": "",
-            "lang": "", "clean_chat": True, "credits": FREE_DAILY_CREDITS,
+            "lang": "", "credits": FREE_DAILY_CREDITS,
             "last_reset": today, "pro_until": 0, "referrals": 0, "total_dl": 0, "discount": 0,
         }
         USER_RAM_CACHE[user_id] = u
@@ -171,7 +206,7 @@ async def sync_user_from_db(user_id: int, name: str = "", username: str = "", re
         if not u:
             u = {
                 "user_id": user_id, "name": name, "username": username,
-                "lang": "", "clean_chat": True, "credits": FREE_DAILY_CREDITS,
+                "lang": "", "credits": FREE_DAILY_CREDITS,
                 "last_reset": today, "pro_until": 0, "ref_by": ref_by if ref_by != user_id else 0,
                 "referrals": 0, "total_dl": 0, "discount": 0, "joined_at": time.time(),
             }
@@ -399,76 +434,122 @@ async def video_bytes_to_mp3(video_bytes: bytes) -> bytes | None:
     return None
 
 
-# ================= AI ENGINE (FAST 12s TIMEOUT + AUTO MODEL DISCOVERY + GROQ) =================
+# ================= AI ENGINE (GEMINI + GROQ DEC 2026 ACTIVE MODELS) =================
 
-async def ask_ai(prompt: str, image_bytes: bytes | None = None, history: list[dict] | None = None, system_hint: str = "") -> tuple[str, bool, str]:
-    errors_log = []
+async def _call_gemini(prompt: str, image_bytes: bytes | None, history: list[dict] | None, system_hint: str) -> tuple[str, bool, str]:
+    if not GEMINI_API_KEY:
+        return "GEMINI_API_KEY set nahi hai", False, ""
+    contents = []
+    if system_hint:
+        contents.append({"role": "user", "parts": [{"text": f"[Instruction: {system_hint}]"}]})
+        contents.append({"role": "model", "parts": [{"text": "Understood."}]})
+    if history:
+        for h_item in history[-6:]:
+            contents.append({"role": h_item["role"], "parts": [{"text": h_item["text"]}]})
 
-    if GEMINI_API_KEY:
-        contents = []
-        if system_hint:
-            contents.append({"role": "user", "parts": [{"text": f"[Instruction: {system_hint}]"}]})
-            contents.append({"role": "model", "parts": [{"text": "OK."}]})
-        if history:
-            for h_item in history[-6:]:
-                contents.append({"role": h_item["role"], "parts": [{"text": h_item["text"]}]})
+    cur_parts = [{"text": prompt}]
+    if image_bytes:
+        cur_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(image_bytes).decode()}})
+    contents.append({"role": "user", "parts": cur_parts})
 
-        cur_parts = [{"text": prompt}]
-        if image_bytes:
-            cur_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(image_bytes).decode()}})
-        contents.append({"role": "user", "parts": cur_parts})
+    errs = []
+    async with ClientSession(timeout=ClientTimeout(total=15)) as sess:
+        for model_name in ACTIVE_GEMINI_MODELS[:6]:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+            try:
+                async with sess.post(
+                    url,
+                    headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                    json={"contents": contents},
+                ) as resp:
+                    body = await resp.json(content_type=None)
+                    if resp.status == 200:
+                        try:
+                            txt = body["candidates"][0]["content"]["parts"][0]["text"]
+                            return txt, True, f"Gemini ({model_name})"
+                        except Exception:
+                            errs.append(f"{model_name}: Empty response")
+                    else:
+                        emsg = body.get("error", {}).get("message", f"HTTP {resp.status}")
+                        errs.append(f"{model_name}: {emsg[:65]}")
+                        if "API_KEY_INVALID" in str(body) or "API key not valid" in emsg:
+                            return f"Invalid GEMINI_API_KEY ({emsg[:60]})", False, ""
+            except Exception as e:
+                errs.append(f"{model_name}: {str(e)[:45]}")
+    return " | ".join(errs[:2]), False, ""
 
-        async with ClientSession(timeout=ClientTimeout(total=15)) as sess:
-            for model_name in ACTIVE_GEMINI_MODELS[:3]:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-                try:
-                    async with sess.post(
-                        url,
-                        headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
-                        json={"contents": contents},
-                    ) as resp:
-                        body = await resp.json(content_type=None)
-                        if resp.status == 200:
-                            try:
-                                txt = body["candidates"][0]["content"]["parts"][0]["text"]
-                                STATS["ai_queries"] += 1
-                                return txt, True, f"Gemini ({model_name})"
-                            except Exception:
-                                errors_log.append(f"{model_name}: Empty reply")
-                        else:
-                            emsg = body.get("error", {}).get("message", f"HTTP {resp.status}")
-                            errors_log.append(f"{model_name}: {emsg[:70]}")
-                            if "API_KEY_INVALID" in str(body) or "API key not valid" in emsg:
-                                break
-                except Exception as e:
-                    errors_log.append(f"{model_name}: {str(e)[:45]}")
 
-    if GROQ_API_KEY and image_bytes is None:
-        msgs = []
-        if system_hint:
-            msgs.append({"role": "system", "content": system_hint})
-        if history:
-            for h_item in history[-6:]:
-                msgs.append({"role": "assistant" if h_item["role"] == "model" else "user", "content": h_item["text"]})
-        msgs.append({"role": "user", "content": prompt})
-        try:
-            async with ClientSession(timeout=ClientTimeout(total=15)) as sess:
+async def _call_groq(prompt: str, history: list[dict] | None, system_hint: str) -> tuple[str, bool, str]:
+    if not GROQ_API_KEY:
+        return "GROQ_API_KEY set nahi hai", False, ""
+    msgs = []
+    if system_hint:
+        msgs.append({"role": "system", "content": system_hint})
+    if history:
+        for h_item in history[-6:]:
+            msgs.append({"role": "assistant" if h_item["role"] == "model" else "user", "content": h_item["text"]})
+    msgs.append({"role": "user", "content": prompt})
+
+    errs = []
+    async with ClientSession(timeout=ClientTimeout(total=15)) as sess:
+        for gmodel in ACTIVE_GROQ_MODELS[:4]:
+            try:
                 async with sess.post(
                     "https://api.groq.com/openai/v1/chat/completions",
                     headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-                    json={"model": "llama-3.3-70b-versatile", "messages": msgs, "max_tokens": 1800},
+                    json={"model": gmodel, "messages": msgs, "max_tokens": 1800},
                 ) as resp:
                     data = await resp.json(content_type=None)
                     if resp.status == 200:
-                        STATS["ai_queries"] += 1
-                        return data["choices"][0]["message"]["content"], True, "Groq (Llama 3.3)"
-                    errors_log.append(f"Groq: {data.get('error', {}).get('message', resp.status)}")
-        except Exception as e:
-            errors_log.append(f"Groq: {str(e)[:45]}")
+                        return data["choices"][0]["message"]["content"], True, f"Groq ({gmodel})"
+                    emsg = data.get("error", {}).get("message", f"HTTP {resp.status}")
+                    errs.append(f"{gmodel}: {emsg[:60]}")
+                    if resp.status == 401:
+                        return "Invalid GROQ_API_KEY", False, ""
+            except Exception as e:
+                errs.append(f"{gmodel}: {str(e)[:45]}")
+    return " | ".join(errs[:2]), False, ""
+
+
+async def ask_ai(prompt: str, image_bytes: bytes | None = None, history: list[dict] | None = None, system_hint: str = "") -> tuple[str, bool, str]:
+    if not AI_DISCOVERED:
+        await discover_ai_models()
+
+    errs = []
+    if GEMINI_API_KEY:
+        txt, ok, prov = await _call_gemini(prompt, image_bytes, history, system_hint)
+        if ok:
+            STATS["ai_queries"] += 1
+            return txt, True, prov
+        errs.append(f"Gemini -> {txt}")
+
+    if GROQ_API_KEY and image_bytes is None:
+        txt, ok, prov = await _call_groq(prompt, history, system_hint)
+        if ok:
+            STATS["ai_queries"] += 1
+            return txt, True, prov
+        errs.append(f"Groq -> {txt}")
 
     if not GEMINI_API_KEY and not GROQ_API_KEY:
-        return "NO_KEYS: GEMINI_API_KEY ya GROQ_API_KEY Render me add karein.", False, "None"
-    return "\n".join(errors_log[:3]), False, "Failed"
+        return "Render me GEMINI_API_KEY ya GROQ_API_KEY add nahi ki gayi hai!", False, "None"
+    return "\n".join(errs), False, "Failed"
+
+
+async def test_ai_providers() -> tuple[str, str]:
+    await discover_ai_models()
+    if GEMINI_API_KEY:
+        g_txt, g_ok, g_prov = await _call_gemini("Say OK", None, None, "")
+        gem_status = f"🟢 Working ({g_prov})" if g_ok else f"🔴 {g_txt}"
+    else:
+        gem_status = "🟡 Key Not Set"
+
+    if GROQ_API_KEY:
+        q_txt, q_ok, q_prov = await _call_groq("Say OK", None, "")
+        groq_status = f"🟢 Working ({q_prov})" if q_ok else f"🔴 {q_txt}"
+    else:
+        groq_status = "🟡 Key Not Set"
+
+    return gem_status, groq_status
 
 
 async def publish_seo_page(title: str, body_text: str, category: str = "Knowledge") -> str | None:
@@ -582,9 +663,7 @@ def _merge_items_to_pdf(items: list[tuple[str, bytes]]) -> bytes:
 def _split_pdf_pages(pdf_bytes: bytes, start_p: int, end_p: int) -> bytes:
     reader = PdfReader(BytesIO(pdf_bytes))
     writer = PdfWriter()
-    s = max(1, start_p) - 1
-    e = min(len(reader.pages), end_p)
-    for i in range(s, e):
+    for i in range(max(1, start_p) - 1, min(len(reader.pages), end_p)):
         writer.add_page(reader.pages[i])
     out = BytesIO()
     writer.write(out)
@@ -592,9 +671,8 @@ def _split_pdf_pages(pdf_bytes: bytes, start_p: int, end_p: int) -> bytes:
 
 
 def _lock_pdf(pdf_bytes: bytes, password: str) -> bytes:
-    reader = PdfReader(BytesIO(pdf_bytes))
     writer = PdfWriter()
-    for p in reader.pages:
+    for p in PdfReader(BytesIO(pdf_bytes)).pages:
         writer.add_page(p)
     writer.encrypt(password)
     out = BytesIO()
