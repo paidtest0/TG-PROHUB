@@ -1,6 +1,13 @@
-python-telegram-bot>=21.6
-aiohttp>=3.9.0
-pymongo>=4.9.0
-yt-dlp[default]
-Pillow>=10.0.0
-pypdf>=4.0.0
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+CMD ["python", "bot.py"]
