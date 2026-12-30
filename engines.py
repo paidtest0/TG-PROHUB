@@ -67,11 +67,11 @@ USER_RAM_CACHE: dict[int, dict] = {}
 FSUB_CACHE: dict[int, float] = {}
 URL_STORE: dict[str, str] = {}
 FORMAT_STORE: dict[str, dict] = {}
+LAST_DL_TIME: dict[int, float] = {}
 STATS = {"downloads": 0, "cache_hits": 0, "ai_queries": 0, "files_done": 0}
 
 
 async def discover_ai_models():
-    """Discovers live text-capable Gemini & Groq models for the configured API keys."""
     global ACTIVE_GEMINI_MODELS, ACTIVE_GROQ_MODELS, AI_DISCOVERED
     AI_DISCOVERED = True
 
@@ -104,7 +104,6 @@ async def discover_ai_models():
                             merged = ([GEMINI_MODEL] if GEMINI_MODEL else []) + valid
                             seen = set()
                             ACTIVE_GEMINI_MODELS = [x for x in merged if not (x in seen or seen.add(x))][:6]
-                            logger.info(f"Discovered Gemini models: {ACTIVE_GEMINI_MODELS}")
         except Exception as e:
             logger.warning(f"Gemini discovery note: {e}")
 
@@ -121,7 +120,6 @@ async def discover_ai_models():
                         if ids:
                             preferred = [m for m in ACTIVE_GROQ_MODELS if m in ids]
                             ACTIVE_GROQ_MODELS = preferred + [m for m in ids if m not in preferred][:3]
-                            logger.info(f"Discovered Groq models: {ACTIVE_GROQ_MODELS}")
         except Exception as e:
             logger.warning(f"Groq discovery note: {e}")
 
@@ -266,7 +264,24 @@ async def consume_credit(user_id: int, owner_id: int, amount: int = 1) -> tuple[
     return True, u["credits"]
 
 
-# ================= URL & MEDIA ENGINE =================
+# ================= COOLDOWN ENGINE (60s FREE / 20s PRO / 0s OWNER) =================
+
+def check_dl_cooldown(user_id: int, is_pro_user: bool, owner_id: int) -> int:
+    if user_id == owner_id:
+        return 0
+    required_wait = 20 if is_pro_user else 60
+    last_t = LAST_DL_TIME.get(user_id, 0)
+    elapsed = time.time() - last_t
+    if elapsed < required_wait:
+        return int(required_wait - elapsed) + 1
+    return 0
+
+
+def record_dl_time(user_id: int):
+    LAST_DL_TIME[user_id] = time.time()
+
+
+# ================= MULTI-PLATFORM DOWNLOAD ENGINE =================
 
 def normalize_url(url: str) -> str:
     try:
@@ -292,91 +307,208 @@ def is_supported_media_url(text: str) -> str | None:
         return None
     url = m.group(1)
     domains = (
-        "youtube.com", "youtu.be", "instagram.com", "facebook.com", "fb.watch",
-        "twitter.com", "x.com", "pinterest.com", "pin.it", "reddit.com", "vimeo.com",
-        "dailymotion.com", "threads.net", "snapchat.com", "soundcloud.com", "terabox",
+        "youtube.com", "youtu.be", "instagram.com", "instagr.am",
+        "facebook.com", "fb.watch", "fb.com", "twitter.com", "x.com",
+        "tiktok.com", "pinterest.com", "pin.it", "reddit.com", "redd.it",
+        "vimeo.com", "dailymotion.com", "dai.ly", "threads.net", "threads.com",
+        "snapchat.com", "soundcloud.com", "twitch.tv", "terabox",
     )
     return url if any(d in url.lower() for d in domains) else None
 
 
-def build_ytdlp_base_args(url: str) -> list[str]:
-    args = ["--no-playlist", "--no-warnings", "--socket-timeout", "12"]
+def build_ytdlp_base_args(use_impersonate: bool = False) -> list[str]:
+    args = ["--no-playlist", "--no-warnings", "--socket-timeout", "15", "--geo-bypass"]
     if os.path.exists(COOKIES_PATH):
         args.extend(["--cookies", COOKIES_PATH])
-    elif "youtube.com" in url.lower() or "youtu.be" in url.lower():
-        args.extend(["--extractor-args", "youtube:player_client=android_vr,ios"])
+    if use_impersonate:
+        args.extend(["--impersonate", "chrome"])
     return args
 
 
+async def fetch_fallback_direct_media(url: str) -> dict | None:
+    """
+    Zero-Error Public API Fallback for X/Twitter, TikTok, Instagram, and Pinterest!
+    Returns {"title": str, "video_url": str, "audio_url": str, "image_url": str, "thumb": str}
+    """
+    low = url.lower()
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=12)) as sess:
+            # 1. X / Twitter via fxtwitter API (Ultra fast, 0 auth!)
+            m_tw = re.search(r"(?:x\.com|twitter\.com)/([^/]+)/status/(\d+)", url, re.IGNORECASE)
+            if m_tw:
+                api_u = f"https://api.fxtwitter.com/{m_tw.group(1)}/status/{m_tw.group(2)}"
+                async with sess.get(api_u) as r:
+                    if r.status == 200:
+                        data = await r.json(content_type=None)
+                        tw = data.get("tweet", {})
+                        media = tw.get("media", {})
+                        vids = media.get("videos") or []
+                        pics = media.get("photos") or []
+                        if vids:
+                            return {
+                                "title": tw.get("text", "X Video")[:75],
+                                "video_url": vids[0].get("url"),
+                                "thumb": vids[0].get("thumbnail_url", ""),
+                            }
+                        if pics:
+                            return {
+                                "title": tw.get("text", "X Photo")[:75],
+                                "image_url": pics[0].get("url"),
+                            }
+
+            # 2. TikTok via tikwm API (No Watermark HD!)
+            if "tiktok.com" in low:
+                async with sess.get(f"https://www.tikwm.com/api/?url={quote(url, safe='')}") as r:
+                    if r.status == 200:
+                        data = await r.json(content_type=None)
+                        d = data.get("data") or {}
+                        if d.get("play"):
+                            return {
+                                "title": d.get("title") or "TikTok Video",
+                                "video_url": d.get("hdplay") or d.get("play"),
+                                "audio_url": d.get("music") or "",
+                                "thumb": d.get("cover") or "",
+                            }
+
+            # 3. Instagram / Pinterest / Threads mobile OG fallback
+            if any(k in low for k in ("instagram.com", "pinterest.com", "pin.it", "threads.")):
+                headers = {
+                    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+                }
+                async with sess.get(url, headers=headers, allow_redirects=True) as r:
+                    if r.status == 200:
+                        html_body = await r.text(errors="ignore")
+                        mv = re.search(r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']', html_body)
+                        mi = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', html_body)
+                        mt = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html_body)
+                        if mv or mi:
+                            return {
+                                "title": html.unescape(mt.group(1))[:75] if mt else "Social Media",
+                                "video_url": html.unescape(mv.group(1)) if mv else "",
+                                "image_url": html.unescape(mi.group(1)) if mi else "",
+                                "thumb": html.unescape(mi.group(1)) if mi else "",
+                            }
+    except Exception as e:
+        logger.warning(f"Fallback extractor note: {e}")
+    return None
+
+
 async def inspect_available_qualities(url: str) -> tuple[dict | None, str]:
-    cmd = ["yt-dlp", "--dump-single-json"] + build_ytdlp_base_args(url) + [url]
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=22)
-    except asyncio.TimeoutError:
-        proc.kill()
-        return None, "Timeout"
+    # Try standard yt-dlp first, then impersonate chrome
+    for use_imp in (False, True):
+        cmd = ["yt-dlp", "--dump-single-json"] + build_ytdlp_base_args(use_imp) + [url]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=22)
+        except asyncio.TimeoutError:
+            proc.kill()
+            continue
 
-    if proc.returncode != 0 or not out:
-        err_s = err.decode(errors="ignore")
-        if "Sign in to confirm" in err_s or "confirm you" in err_s:
+        if proc.returncode == 0 and out:
+            try:
+                info = json.loads(out.decode(errors="ignore"))
+                height_map: dict[int, dict] = {}
+                for f in (info.get("formats") or []):
+                    if f.get("vcodec", "none") == "none":
+                        continue
+                    h = f.get("height")
+                    if not h or h < 144:
+                        continue
+                    bucket = min([144, 240, 360, 480, 720, 1080, 1440, 2160], key=lambda x: abs(x - h))
+                    fsize = f.get("filesize") or f.get("filesize_approx") or 0
+                    has_audio = f.get("acodec", "none") != "none"
+                    cur = height_map.get(bucket)
+                    if not cur or (has_audio and not cur["has_audio"]) or (fsize > 0 and cur["size"] == 0):
+                        height_map[bucket] = {
+                            "height": bucket, "size": fsize, "has_audio": has_audio,
+                            "url": f.get("url") if has_audio else None,
+                        }
+                choices = sorted(height_map.values(), key=lambda x: x["height"], reverse=True)[:5]
+                return {
+                    "title": info.get("title") or "Media Video",
+                    "thumb": info.get("thumbnail") or "",
+                    "dur": info.get("duration") or 0,
+                    "choices": choices,
+                    "fallback": None,
+                }, "ok"
+            except Exception:
+                pass
+
+    # Fallback API (X, TikTok, Insta, Pinterest)
+    fb = await fetch_fallback_direct_media(url)
+    if fb and (fb.get("video_url") or fb.get("image_url")):
+        choices = []
+        if fb.get("video_url"):
+            choices.append({"height": 720, "size": 0, "has_audio": True, "url": fb["video_url"]})
+        return {
+            "title": fb.get("title") or "Media",
+            "thumb": fb.get("thumb") or fb.get("image_url") or "",
+            "dur": 0,
+            "choices": choices,
+            "fallback": fb,
+        }, "ok"
+
+    return None, "FALLBACK"
+
+
+async def download_with_progress(url: str, height: int | None, is_mp3: bool, out_prefix: str, progress_cb=None) -> tuple[str | None, str]:
+    """Downloads with real-time stdout percentage/speed parsing and automatic impersonation retry."""
+    for use_imp in (False, True):
+        cmd = ["yt-dlp", "--newline", "--progress", "--max-filesize", "48M", "-o", f"{out_prefix}.%(ext)s"] + build_ytdlp_base_args(use_imp)
+        if is_mp3:
+            cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "128K"])
+        elif height:
+            cmd.extend(["-f", f"bestvideo[height<={height}][filesize<44M]+bestaudio/best[height<={height}][filesize<48M]/best[height<={height}]", "--merge-output-format", "mp4"])
+        else:
+            cmd.extend(["-f", "b[filesize<48M][ext=mp4]/b[ext=mp4]/b", "--merge-output-format", "mp4"])
+
+        cmd.append(url)
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+
+        last_cb_time = 0.0
+        last_lines = []
+        dl_regex = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?(\S+)(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?")
+
+        try:
+            async def _read_stream():
+                nonlocal last_cb_time
+                while True:
+                    line_b = await proc.stdout.readline()
+                    if not line_b:
+                        break
+                    line = line_b.decode(errors="ignore").strip()
+                    if line:
+                        last_lines.append(line)
+                        if len(last_lines) > 10:
+                            last_lines.pop(0)
+                    m = dl_regex.search(line)
+                    if m and progress_cb and (time.time() - last_cb_time >= 1.4):
+                        last_cb_time = time.time()
+                        pct = float(m.group(1))
+                        sz = m.group(2) or ""
+                        spd = m.group(3) or "Fast"
+                        eta = m.group(4) or "00:02"
+                        await progress_cb(pct, sz, spd, eta)
+
+            await asyncio.wait_for(_read_stream(), timeout=85)
+            await proc.wait()
+        except asyncio.TimeoutError:
+            proc.kill()
+            return None, "TIMEOUT"
+
+        for fn in os.listdir("/tmp"):
+            full = os.path.join("/tmp", fn)
+            if full.startswith(out_prefix) and os.path.getsize(full) > 0:
+                return full, "ok"
+
+        joined = "\n".join(last_lines)
+        if "Sign in to confirm" in joined or "confirm you" in joined:
             return None, "YT_BOT_CHECK"
-        return None, err_s[:180] or "Inspect failed"
+        if "File is larger" in joined or "max-filesize" in joined:
+            return None, "TOO_LARGE"
+        # Otherwise retry once with chrome impersonation
 
-    try:
-        info = json.loads(out.decode(errors="ignore"))
-    except Exception:
-        return None, "JSON error"
-
-    height_map: dict[int, dict] = {}
-    for f in (info.get("formats") or []):
-        if f.get("vcodec", "none") == "none":
-            continue
-        h = f.get("height")
-        if not h or h < 144:
-            continue
-        bucket = min([144, 240, 360, 480, 720, 1080, 1440, 2160], key=lambda x: abs(x - h))
-        fsize = f.get("filesize") or f.get("filesize_approx") or 0
-        has_audio = f.get("acodec", "none") != "none"
-        cur = height_map.get(bucket)
-        if not cur or (has_audio and not cur["has_audio"]) or (fsize > 0 and cur["size"] == 0):
-            height_map[bucket] = {
-                "height": bucket, "size": fsize, "has_audio": has_audio,
-                "url": f.get("url") if has_audio else None,
-            }
-
-    choices = sorted(height_map.values(), key=lambda x: x["height"], reverse=True)[:5]
-    return {"title": info.get("title") or "Media Video", "thumb": info.get("thumbnail") or "", "dur": info.get("duration") or 0, "choices": choices}, "ok"
-
-
-async def download_exact_quality(url: str, height: int | None, is_mp3: bool, out_prefix: str) -> tuple[str | None, str]:
-    cmd = ["yt-dlp", "--max-filesize", "48M", "-o", f"{out_prefix}.%(ext)s"] + build_ytdlp_base_args(url)
-    if is_mp3:
-        cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "128K"])
-    elif height:
-        cmd.extend(["-f", f"bestvideo[height<={height}][filesize<44M]+bestaudio/best[height<={height}][filesize<48M]/best[height<={height}]", "--merge-output-format", "mp4"])
-    else:
-        cmd.extend(["-f", "b[filesize<48M][ext=mp4]/b[ext=mp4]/b", "--merge-output-format", "mp4"])
-
-    cmd.append(url)
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    try:
-        _, err = await asyncio.wait_for(proc.communicate(), timeout=85)
-    except asyncio.TimeoutError:
-        proc.kill()
-        return None, "Timeout"
-
-    for fn in os.listdir("/tmp"):
-        full = os.path.join("/tmp", fn)
-        if full.startswith(out_prefix) and os.path.getsize(full) > 0:
-            return full, "ok"
-
-    err_txt = err.decode(errors="ignore")
-    if "Sign in to confirm" in err_txt or "confirm you" in err_txt:
-        return None, "YT_BOT_CHECK"
-    if "File is larger" in err_txt or "max-filesize" in err_txt:
-        return None, "TOO_LARGE"
-    return None, err_txt[:150] or "Download failed"
+    return None, "FALLBACK_NEEDED"
 
 
 async def search_music_tracks(query_str: str) -> list[dict]:
@@ -386,10 +518,9 @@ async def search_music_tracks(query_str: str) -> list[dict]:
         else [f"scsearch5:{query_str}", f"ytsearch5:{query_str}"]
     )
     for target in search_targets:
-        cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", "--socket-timeout", "12"]
+        cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", "--socket-timeout", "12", target]
         if os.path.exists(COOKIES_PATH):
-            cmd.extend(["--cookies", COOKIES_PATH])
-        cmd.append(target)
+            cmd.insert(1, "--cookies"); cmd.insert(2, COOKIES_PATH)
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=18)
@@ -465,8 +596,7 @@ async def _call_gemini(prompt: str, image_bytes: bytes | None, history: list[dic
                     body = await resp.json(content_type=None)
                     if resp.status == 200:
                         try:
-                            txt = body["candidates"][0]["content"]["parts"][0]["text"]
-                            return txt, True, f"Gemini ({model_name})"
+                            return body["candidates"][0]["content"]["parts"][0]["text"], True, f"Gemini ({model_name})"
                         except Exception:
                             errs.append(f"{model_name}: Empty response")
                     else:
@@ -514,7 +644,6 @@ async def _call_groq(prompt: str, history: list[dict] | None, system_hint: str) 
 async def ask_ai(prompt: str, image_bytes: bytes | None = None, history: list[dict] | None = None, system_hint: str = "") -> tuple[str, bool, str]:
     if not AI_DISCOVERED:
         await discover_ai_models()
-
     errs = []
     if GEMINI_API_KEY:
         txt, ok, prov = await _call_gemini(prompt, image_bytes, history, system_hint)
