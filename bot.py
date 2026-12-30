@@ -3,23 +3,18 @@ import re
 import html
 import json
 import time
-import base64
 import secrets
-import hashlib
 import asyncio
 import logging
 from io import BytesIO
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, quote
-from PIL import Image, ImageOps, ImageEnhance
-from pypdf import PdfReader
 from aiohttp import web, ClientSession, ClientTimeout
-from pymongo import AsyncMongoClient
 from telegram import (
     Update,
+    BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
 )
-from telegram.constants import ParseMode
+from telegram.constants import ParseMode, ChatAction
 from telegram.request import HTTPXRequest
 from telegram.error import RetryAfter, BadRequest
 from telegram.ext import (
@@ -31,40 +26,16 @@ from telegram.ext import (
     filters,
 )
 
-# ================= LOGGING =================
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
-logger = logging.getLogger("TGSuperHubPro")
+import i18n
+import engines as eng
 
-# ================= ENV VARIABLES =================
+logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
+logger = logging.getLogger("TGSuperHubBot")
+
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.environ.get("OWNER_ID", "0").strip() or 0)
-MONGO_URI = os.environ.get("MONGO_URI", "").strip()
-
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-
 FORCE_SUB_CHANNEL = os.environ.get("FORCE_SUB_CHANNEL", "").strip()
 UPI_ID = os.environ.get("UPI_ID", "yourupi@oksbi").strip()
-SITE_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://your-app.onrender.com").rstrip("/")
-YT_COOKIES = os.environ.get("YT_COOKIES", "").strip()
-SHORTENER_API = os.environ.get("SHORTENER_API", "").strip()
-
-MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "2"))
-FREE_DAILY_CREDITS = int(os.environ.get("FREE_DAILY_CREDITS", "10"))
-COOKIES_PATH = "/tmp/yt_cookies.txt"
-
-GEMINI_FALLBACK_MODELS = [
-    GEMINI_MODEL,
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-4-hydrogen",
-    "gemini-2.5-flash-lite",
-]
 
 PLANS = {
     "1m": {"label": "1 Month Pro", "days": 30, "price": 99},
@@ -72,276 +43,274 @@ PLANS = {
     "lt": {"label": "Lifetime VIP", "days": 3650, "price": 499},
 }
 
-# ================= GLOBAL STATE =================
-DB = None
-USERS_COLL = None
-CACHE_COLL = None
-SEO_COLL = None
-CHANNELS_COLL = None
-COUPONS_COLL = None
-CLAIMS_COLL = None
-SETTINGS_COLL = None
-
+MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "2"))
 DL_SEMAPHORE = asyncio.Semaphore(MAX_WORKERS)
 ACTIVE_USER_JOBS: set[int] = set()
 WAITING_QUEUE_COUNT = 0
-URL_STORE: dict[str, str] = {}
+
 PENDING_INPUT: dict[int, dict] = {}
+AI_HISTORY: dict[int, list[dict]] = {}
+LAST_AI_OUTPUT: dict[int, tuple[str, str]] = {}
 QUIZ_STATE: dict[int, dict] = {}
+MERGE_BUF: dict[int, list[tuple[str, bytes]]] = {}
+
 BOT_USERNAME = ""
 BOT_REF = None
-
-STATS = {"downloads": 0, "cache_hits": 0, "ai_queries": 0, "files_done": 0}
-
-
-# ================= DATABASE =================
-
-async def init_db():
-    global DB, USERS_COLL, CACHE_COLL, SEO_COLL, CHANNELS_COLL, COUPONS_COLL, CLAIMS_COLL, SETTINGS_COLL
-    if not MONGO_URI:
-        logger.warning("MONGO_URI set nahi hai!")
-        return
-
-    client = AsyncMongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
-    DB = client["tg_superhub_pro"]
-    USERS_COLL = DB["users"]
-    CACHE_COLL = DB["media_cache"]
-    SEO_COLL = DB["seo_pages"]
-    CHANNELS_COLL = DB["channels_dir"]
-    COUPONS_COLL = DB["coupons"]
-    CLAIMS_COLL = DB["claims"]
-    SETTINGS_COLL = DB["bot_settings"]
-
-    await USERS_COLL.create_index("user_id", unique=True)
-    await CACHE_COLL.create_index("cache_key", unique=True)
-    await SEO_COLL.create_index("slug", unique=True)
-    await CHANNELS_COLL.create_index("username", unique=True)
-    await COUPONS_COLL.create_index("code", unique=True)
-    await CLAIMS_COLL.create_index("token", unique=True)
-
-    # Restore saved YT cookies from MongoDB if present
-    if not YT_COOKIES:
-        cdoc = await SETTINGS_COLL.find_one({"_id": "yt_cookies"})
-        if cdoc and cdoc.get("content"):
-            with open(COOKIES_PATH, "w", encoding="utf-8") as f:
-                f.write(cdoc["content"])
-            logger.info("Restored YT cookies from MongoDB!")
-    logger.info("MongoDB Connected & Indexed!")
-
-
-async def get_or_create_user(user_id: int, name: str = "", username: str = "", ref_by: int = 0) -> tuple[dict, bool]:
-    today = time.strftime("%Y-%m-%d")
-    if USERS_COLL is None:
-        return {
-            "user_id": user_id, "name": name, "credits": FREE_DAILY_CREDITS,
-            "last_reset": today, "pro_until": 0, "referrals": 0, "total_dl": 0, "discount": 0,
-        }, False
-
-    u = await USERS_COLL.find_one({"user_id": user_id})
-    if not u:
-        u = {
-            "user_id": user_id, "name": name, "username": username,
-            "credits": FREE_DAILY_CREDITS, "last_reset": today,
-            "pro_until": 0, "ref_by": ref_by if ref_by != user_id else 0,
-            "referrals": 0, "total_dl": 0, "discount": 0, "joined_at": time.time(),
-        }
-        await USERS_COLL.insert_one(u)
-        if ref_by and ref_by != user_id:
-            await USERS_COLL.update_one({"user_id": ref_by}, {"$inc": {"referrals": 1, "credits": 10}})
-        return u, True
-
-    if u.get("last_reset") != today:
-        new_cred = max(u.get("credits", 0), FREE_DAILY_CREDITS)
-        await USERS_COLL.update_one({"user_id": user_id}, {"$set": {"last_reset": today, "credits": new_cred}})
-        u["credits"] = new_cred
-        u["last_reset"] = today
-
-    return u, False
-
-
-def is_pro(user: dict) -> bool:
-    return user.get("user_id") == OWNER_ID or user.get("pro_until", 0) > time.time()
-
-
-async def consume_credit(user_id: int, amount: int = 1) -> tuple[bool, int]:
-    if user_id == OWNER_ID or USERS_COLL is None:
-        return True, 999
-    u, _ = await get_or_create_user(user_id)
-    if is_pro(u):
-        return True, 999
-    if u.get("credits", 0) < amount:
-        return False, u.get("credits", 0)
-    await USERS_COLL.update_one({"user_id": user_id}, {"$inc": {"credits": -amount}})
-    return True, u["credits"] - amount
 
 
 # ================= HELPERS =================
 
-def normalize_url(url: str) -> str:
-    try:
-        p = urlparse(url.strip())
-        qs = parse_qs(p.query)
-        keep = {"v": qs["v"]} if ("youtube.com" in p.netloc and "v" in qs) else {}
-        return urlunparse((p.scheme, p.netloc.lower(), p.path.rstrip("/"), "", urlencode(keep, doseq=True), ""))
-    except Exception:
-        return url.strip()
+def user_footer_kb(lang: str, retry_cb: str | None = None) -> InlineKeyboardMarkup:
+    rows = []
+    top = []
+    if retry_cb:
+        top.append(InlineKeyboardButton("🔄 Do Another", callback_data=retry_cb))
+    top.append(InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main"))
+    rows.append(top)
+    rows.append([InlineKeyboardButton(i18n.tr(lang, "btn_sup"), callback_data="sup:ask")])
+    return InlineKeyboardMarkup(rows)
 
 
-def url_hash(url: str) -> str:
-    h = hashlib.md5(normalize_url(url).encode()).hexdigest()[:10]
-    URL_STORE[h] = url.strip()
-    if len(URL_STORE) > 5000:
-        URL_STORE.pop(next(iter(URL_STORE)))
-    return h
-
-
-def is_supported_media_url(text: str) -> str | None:
-    m = re.search(r"(https?://[^\s]+)", text)
-    if not m:
-        return None
-    url = m.group(1)
-    domains = (
-        "youtube.com", "youtu.be", "instagram.com", "facebook.com", "fb.watch",
-        "twitter.com", "x.com", "pinterest.com", "pin.it", "reddit.com", "vimeo.com",
-        "dailymotion.com", "threads.net", "snapchat.com", "soundcloud.com", "terabox",
-    )
-    return url if any(d in url.lower() for d in domains) else None
-
-
-async def check_force_sub(bot, user_id: int) -> bool:
+async def check_force_sub_fast(bot, user_id: int) -> bool:
     if not FORCE_SUB_CHANNEL or user_id == OWNER_ID:
+        return True
+    last_ok = eng.FSUB_CACHE.get(user_id, 0)
+    if time.time() - last_ok < 300:
         return True
     try:
         chat_ref = int(FORCE_SUB_CHANNEL) if FORCE_SUB_CHANNEL.lstrip("-").isdigit() else FORCE_SUB_CHANNEL
         m = await bot.get_chat_member(chat_ref, user_id)
-        return m.status in ("member", "administrator", "creator")
+        if m.status in ("member", "administrator", "creator"):
+            eng.FSUB_CACHE[user_id] = time.time()
+            return True
+        return False
     except Exception:
         return True
 
 
-async def safe_edit(query, text: str, markup=None):
+async def safe_edit(target, text: str, markup=None):
     try:
-        await query.edit_message_text(
-            text=text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True
+        await target.edit_message_text(
+            text=text[:4090], parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True
         )
     except BadRequest as e:
         if "message is not modified" not in str(e).lower():
-            raise
+            logger.warning(f"Edit HTML error ({e}), falling back to plain.")
+            plain = re.sub(r"<[^>]+>", "", text)
+            try:
+                await target.edit_message_text(text=plain[:4090], reply_markup=markup, disable_web_page_preview=True)
+            except Exception:
+                pass
 
 
-def cancel_kb(back_cb: str = "hub:main") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel & Back", callback_data=back_cb)]])
-
-
-# ================= 1. MULTI-OPTION VIDEO & AUDIO DOWNLOAD ENGINE =================
-
-def build_ytdlp_base_args(url: str) -> list[str]:
-    args = ["--no-playlist", "--no-warnings", "--socket-timeout", "15"]
-    if os.path.exists(COOKIES_PATH):
-        args.extend(["--cookies", COOKIES_PATH])
-    elif "youtube.com" in url.lower() or "youtu.be" in url.lower():
-        # android_vr client helps bypass many YT cloud checks without cookies
-        args.extend(["--extractor-args", "youtube:player_client=android_vr,ios"])
-    return args
-
-
-async def run_ytdlp_json(url: str) -> tuple[dict | None, str]:
-    cmd = ["yt-dlp", "--dump-single-json"] + build_ytdlp_base_args(url) + [url]
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+async def notify_owner_error(bot, uid: int, feature: str, tech_err: str):
+    if not OWNER_ID or uid == OWNER_ID:
+        return
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=28)
-    except asyncio.TimeoutError:
-        proc.kill()
-        return None, "Timeout"
-    if proc.returncode != 0 or not out:
-        return None, err.decode(errors="ignore")[:180]
-    try:
-        return json.loads(out.decode(errors="ignore")), "ok"
+        await bot.send_message(
+            OWNER_ID,
+            f"⚠️ <b>System Error Alert</b>\n• User: <code>{uid}</code>\n• Feature: <code>{feature}</code>\n• Error: <code>{html.escape(tech_err[:400])}</code>",
+            parse_mode=ParseMode.HTML,
+        )
     except Exception:
-        return None, "JSON parse error"
+        pass
 
 
-async def download_media_file(url: str, mode: str, out_prefix: str) -> tuple[str | None, str]:
-    cmd = ["yt-dlp", "--max-filesize", "48M", "-o", f"{out_prefix}.%(ext)s"] + build_ytdlp_base_args(url)
-    if mode == "mp3":
-        cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "128K"])
-    elif mode == "fast":
-        cmd.extend(["-f", "b[filesize<48M][ext=mp4]/b[ext=mp4]/b", "--merge-output-format", "mp4"])
-    else:
-        cmd.extend(["-f", "bv*[filesize<45M]+ba/b[filesize<48M]/b", "--merge-output-format", "mp4"])
+class SmoothLoader:
+    """Clean animated progress bar."""
+    def __init__(self, msg):
+        self.msg = msg
+        self.done = False
+        self.stage = "Connecting..."
+        self.pct = 15
+        self._task = asyncio.create_task(self._loop())
 
-    cmd.append(url)
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    try:
-        _, err = await asyncio.wait_for(proc.communicate(), timeout=90)
-    except asyncio.TimeoutError:
-        proc.kill()
-        return None, "Timeout (File badi ya network slow)"
-
-    for fn in os.listdir("/tmp"):
-        full = os.path.join("/tmp", fn)
-        if full.startswith(out_prefix) and os.path.getsize(full) > 0:
-            return full, "ok"
-
-    err_txt = err.decode(errors="ignore")
-    if "Sign in to confirm" in err_txt or "confirm you" in err_txt:
-        return None, "YT_BOT_CHECK"
-    if "File is larger" in err_txt or "max-filesize" in err_txt:
-        return None, "TOO_LARGE"
-    return None, err_txt[:150] or "Download failed"
-
-
-async def search_music_tracks(query_str: str) -> list[dict]:
-    """Tries YouTube search (if cookies exist) or SoundCloud search (works on Render without cookies!)"""
-    search_targets = (
-        [f"ytsearch5:{query_str}", f"scsearch5:{query_str}"]
-        if os.path.exists(COOKIES_PATH)
-        else [f"scsearch5:{query_str}", f"ytsearch5:{query_str}"]
-    )
-    for target in search_targets:
-        cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", "--socket-timeout", "15"]
-        if os.path.exists(COOKIES_PATH):
-            cmd.extend(["--cookies", COOKIES_PATH])
-        cmd.append(target)
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    async def _loop(self):
+        frames = ["▱▱▱▱▱", "▰▱▱▱▱", "▰▰▱▱▱", "▰▰▰▱▱", "▰▰▰▰▱", "▰▰▰▰▰"]
+        i = 0
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
-            if proc.returncode == 0 and out:
-                data = json.loads(out.decode(errors="ignore"))
-                entries = data.get("entries") or []
-                if entries:
-                    results = []
-                    for e in entries[:5]:
-                        u = e.get("url") or e.get("webpage_url")
-                        if u and not u.startswith("http") and e.get("id"):
-                            u = f"https://www.youtube.com/watch?v={e['id']}"
-                        if u:
-                            results.append({"title": e.get("title", "Track")[:42], "url": u, "dur": e.get("duration") or 0})
-                    if results:
-                        return results
-        except Exception:
+            while not self.done:
+                bar = frames[i % len(frames)]
+                try:
+                    await self.msg.edit_text(
+                        f"⚡ <b>{html.escape(self.stage)}</b>\n<code>{bar}</code> <b>{self.pct}%</b>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
+                i += 1
+                if self.pct < 90:
+                    self.pct += 12
+                await asyncio.sleep(1.3)
+        except asyncio.CancelledError:
             pass
-    return []
+
+    def set_stage(self, stage: str, pct: int):
+        self.stage = stage
+        self.pct = pct
+
+    def stop(self):
+        self.done = True
+        self._task.cancel()
 
 
-async def process_video_download(bot, chat_id: int, status_mid: int, url: str, mode: str, user_id: int):
+# ================= UI BUILDERS =================
+
+def build_lang_menu(is_first: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    txt = i18n.tr("hinglish", "choose_lang") if is_first else "🌐 <b>Select / Change Language:</b>"
+    kb = [
+        [
+            InlineKeyboardButton("🇮🇳 Hinglish", callback_data="lang:set:hinglish"),
+            InlineKeyboardButton("🇮🇳 हिंदी (Hindi)", callback_data="lang:set:hindi"),
+        ],
+        [
+            InlineKeyboardButton("🇬🇧 English", callback_data="lang:set:english"),
+            InlineKeyboardButton("🇮🇳 मराठी", callback_data="lang:set:marathi"),
+        ],
+        [
+            InlineKeyboardButton("🇮🇳 ગુજરાતી", callback_data="lang:set:gujarati"),
+            InlineKeyboardButton("🇮🇳 தமிழ்", callback_data="lang:set:tamil"),
+        ],
+        [
+            InlineKeyboardButton("🇮🇳 বাংলা", callback_data="lang:set:bengali"),
+        ],
+    ]
+    if not is_first:
+        kb.append([InlineKeyboardButton("🏠 Main Menu", callback_data="hub:main")])
+    return txt, InlineKeyboardMarkup(kb)
+
+
+def build_hub_menu(user: dict) -> tuple[str, InlineKeyboardMarkup]:
+    uid = user.get("user_id", 0)
+    lang = user.get("lang") or "hinglish"
+    pro = eng.is_pro(user, OWNER_ID)
+    cred = "♾️ Unlimited (VIP)" if pro else f"⚡ {user.get('credits', 0)} Credits"
+    lang_badge = i18n.LANGUAGES.get(lang, "🇮🇳 Hinglish")
+
+    text = (
+        f"{i18n.tr(lang, 'welcome_title')}\n"
+        f"╭──────────────────────╮\n"
+        f"  👤 <b>User:</b> {html.escape(user.get('name') or 'Friend')}\n"
+        f"  💎 <b>Plan:</b> {'👑 PRO VIP' if pro else '🆓 Free'}  |  {cred}\n"
+        f"  🌐 <b>Lang:</b> {lang_badge}\n"
+        f"╰──────────────────────╯\n"
+        f"{i18n.tr(lang, 'home_hint')}"
+    )
+    kb = [
+        [
+            InlineKeyboardButton(i18n.tr(lang, "btn_dl"), callback_data="hub:dl"),
+            InlineKeyboardButton(i18n.tr(lang, "btn_ai"), callback_data="hub:ai"),
+        ],
+        [
+            InlineKeyboardButton(i18n.tr(lang, "btn_car"), callback_data="hub:car"),
+            InlineKeyboardButton(i18n.tr(lang, "btn_cr"), callback_data="hub:cr"),
+        ],
+        [
+            InlineKeyboardButton(i18n.tr(lang, "btn_fl"), callback_data="hub:fl"),
+            InlineKeyboardButton(i18n.tr(lang, "btn_seo"), url=eng.SITE_URL),
+        ],
+        [
+            InlineKeyboardButton(i18n.tr(lang, "btn_pro"), callback_data="hub:pro"),
+            InlineKeyboardButton(i18n.tr(lang, "btn_ref"), callback_data="hub:ref"),
+        ],
+        [
+            InlineKeyboardButton(i18n.tr(lang, "btn_prof"), callback_data="hub:prof"),
+            InlineKeyboardButton(i18n.tr(lang, "btn_lang"), callback_data="hub:lang"),
+            InlineKeyboardButton(i18n.tr(lang, "btn_sup"), callback_data="sup:ask"),
+        ],
+    ]
+    if uid == OWNER_ID:
+        kb.append([InlineKeyboardButton(i18n.tr(lang, "btn_own"), callback_data="hub:adm")])
+    return text, InlineKeyboardMarkup(kb)
+
+
+def build_pro_menu(user: dict) -> tuple[str, InlineKeyboardMarkup]:
+    disc = user.get("discount", 0)
+    lines = [
+        "💎 <b>PRO VIP PASS — UNLIMITED ACCESS</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        "✅ Unlimited HD Video, Song & Direct Downloads",
+        "✅ Unlimited ChatGPT-Style AI Chat & PDF Export",
+        "✅ Unlimited Custom Quizzes, Resume & Cyber Tools",
+        "✅ Priority Zero-Wait Queue",
+        "",
+        f"💳 <b>UPI ID:</b> <code>{html.escape(UPI_ID)}</code>",
+    ]
+    if disc > 0:
+        lines.append(f"🎟️ <b>Applied Coupon:</b> <code>{disc}% DISCOUNT!</code>")
+    kb = []
+    for pid, pinfo in PLANS.items():
+        final_p = max(1, int(pinfo["price"] * (100 - disc) / 100))
+        kb.append([InlineKeyboardButton(f"👑 {pinfo['label']} — ₹{final_p}", callback_data=f"pro:buy:{pid}")])
+    kb.append([InlineKeyboardButton("🎟️ Apply Coupon", callback_data="pro:coup"), InlineKeyboardButton("🏠 Main Menu", callback_data="hub:main")])
+    return "\n".join(lines), InlineKeyboardMarkup(kb)
+
+
+# ================= VIDEO DOWNLOAD WORKER =================
+
+async def send_quality_picker(msg_or_query, url: str, is_edit: bool = False):
+    h = eng.url_hash(url)
+    loader_msg = msg_or_query if is_edit else await msg_or_query.reply_text("🔍 <b>Available Qualities check kar raha hoon...</b>", parse_mode=ParseMode.HTML)
+    info, err = await eng.inspect_available_qualities(url)
+
+    if not info:
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("⚡ Fast MP4", callback_data=f"dl:do:{h}:fast"), InlineKeyboardButton("🎬 HD MP4", callback_data=f"dl:do:{h}:hd")],
+            [InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"dl:do:{h}:mp3"), InlineKeyboardButton("🖼️ Thumbnail", callback_data=f"dl:do:{h}:thumb")],
+            [InlineKeyboardButton("🏠 Main Menu", callback_data="hub:main")],
+        ])
+        note = "\n⚠️ <i>YouTube ne cloud IP pe verification manga hai (Owner YT Cookies dalne par chalega; Insta/FB/X ready hain).</i>" if err == "YT_BOT_CHECK" else ""
+        await safe_edit(loader_msg, f"🎬 <b>Video Link Ready!</b> Format chunein:{note}", kb)
+        return
+
+    eng.FORMAT_STORE[h] = info
+    if len(eng.FORMAT_STORE) > 3000:
+        eng.FORMAT_STORE.pop(next(iter(eng.FORMAT_STORE)))
+
+    kb_rows, row = [], []
+    for ch in info["choices"]:
+        sz_mb = ch["size"] / (1024 * 1024) if ch["size"] else 0
+        sz_txt = f" (~{sz_mb:.0f}MB)" if sz_mb > 0 else ""
+        link_tag = " 🔗" if sz_mb > 48 else ""
+        row.append(InlineKeyboardButton(f"🎬 {ch['height']}p{sz_txt}{link_tag}", callback_data=f"dl:do:{h}:{ch['height']}"))
+        if len(row) == 2:
+            kb_rows.append(row)
+            row = []
+    if row:
+        kb_rows.append(row)
+
+    if not info["choices"]:
+        kb_rows.append([InlineKeyboardButton("⚡ Fast MP4", callback_data=f"dl:do:{h}:fast"), InlineKeyboardButton("🎬 HD MP4", callback_data=f"dl:do:{h}:hd")])
+
+    kb_rows.append([InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"dl:do:{h}:mp3"), InlineKeyboardButton("🖼️ HD Thumbnail", callback_data=f"dl:do:{h}:thumb")])
+    kb_rows.append([InlineKeyboardButton("🏠 Main Menu", callback_data="hub:main")])
+
+    dur_s = f"⏱️ {int(info['dur'])//60}:{int(info['dur'])%60:02d}" if info["dur"] else ""
+    await safe_edit(
+        loader_msg,
+        f"🎬 <b>{html.escape(info['title'][:85])}</b>\n{dur_s}\n\n👇 <b>Available Quality Chunein:</b>",
+        InlineKeyboardMarkup(kb_rows),
+    )
+
+
+async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choice: str, user_id: int, lang: str):
     global WAITING_QUEUE_COUNT
-    norm = normalize_url(url)
-    cache_key = f"{norm}::{mode}"
+    norm = eng.normalize_url(url)
+    cache_key = f"{norm}::{choice}"
+    fkb = user_footer_kb(lang, "hub:dl")
 
     try:
-        # 1. Instant MongoDB Cache
-        if CACHE_COLL is not None and mode != "thumb":
-            cached = await CACHE_COLL.find_one({"cache_key": cache_key})
+        if eng.CACHE_COLL is not None and choice != "thumb":
+            cached = await eng.CACHE_COLL.find_one({"cache_key": cache_key})
             if cached and cached.get("file_id"):
-                STATS["cache_hits"] += 1
-                STATS["downloads"] += 1
-                cap = f"⚡ <b>{html.escape(cached.get('title', 'Media')[:80])}</b>\n\n🤖 @{BOT_USERNAME}"
+                eng.STATS["cache_hits"] += 1
+                eng.STATS["downloads"] += 1
+                cap = f"⚡ <b>{html.escape(cached.get('title', 'Media')[:80])}</b>\n🤖 @{BOT_USERNAME}"
                 try:
-                    if mode == "mp3":
-                        await bot.send_audio(chat_id=chat_id, audio=cached["file_id"], caption=cap, parse_mode=ParseMode.HTML)
+                    if choice == "mp3":
+                        await bot.send_audio(chat_id, cached["file_id"], caption=cap, parse_mode=ParseMode.HTML, reply_markup=fkb)
                     else:
-                        await bot.send_video(chat_id=chat_id, video=cached["file_id"], caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True)
+                        await bot.send_video(chat_id, cached["file_id"], caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True, reply_markup=fkb)
                     await bot.delete_message(chat_id, status_mid)
                     return
                 except Exception:
@@ -351,79 +320,77 @@ async def process_video_download(bot, chat_id: int, status_mid: int, url: str, m
         pos = WAITING_QUEUE_COUNT
         if pos > 1:
             try:
-                await bot.edit_message_text(chat_id=chat_id, message_id=status_mid, text=f"⏳ <b>Queue Position: #{pos}</b>\nLine me hai, turant aayega...", parse_mode=ParseMode.HTML)
+                await bot.edit_message_text(chat_id=chat_id, message_id=status_mid, text=f"⏳ <b>Queue Position: #{pos}</b>\nLine me hai, turant aa raha hai...", parse_mode=ParseMode.HTML)
             except Exception:
                 pass
 
         async with DL_SEMAPHORE:
             WAITING_QUEUE_COUNT = max(0, WAITING_QUEUE_COUNT - 1)
-            try:
-                await bot.edit_message_text(chat_id=chat_id, message_id=status_mid, text="⚡ <b>Media Fetch Ho Raha Hai...</b>", parse_mode=ParseMode.HTML)
-            except Exception:
-                pass
+            info = eng.FORMAT_STORE.get(eng.url_hash(url)) or {}
+            title = info.get("title") or "Media"
 
-            info, info_err = await run_ytdlp_json(url)
-            title = (info.get("title") if info else None) or "Media"
-
-            # Thumbnail Mode
-            if mode == "thumb":
-                thumb = info.get("thumbnail") if info else None
+            if choice == "thumb":
+                thumb = info.get("thumb")
+                if not thumb:
+                    fresh, _ = await eng.inspect_available_qualities(url)
+                    thumb = fresh.get("thumb") if fresh else None
                 if thumb:
-                    await bot.send_photo(chat_id=chat_id, photo=thumb, caption=f"🖼️ <b>HD Thumbnail:</b> {html.escape(title[:80])}", parse_mode=ParseMode.HTML)
+                    await bot.send_photo(chat_id, thumb, caption="🖼️ <b>HD Thumbnail</b>", parse_mode=ParseMode.HTML, reply_markup=fkb)
                     await bot.delete_message(chat_id, status_mid)
                 else:
-                    await bot.edit_message_text(chat_id=chat_id, message_id=status_mid, text=f"❌ Thumbnail nahi mila.\n<code>{html.escape(info_err)}</code>", parse_mode=ParseMode.HTML)
+                    await bot.edit_message_text(chat_id=chat_id, message_id=status_mid, text="❌ Thumbnail available nahi hai.", reply_markup=fkb)
                 return
 
             direct_url = None
-            if info and mode != "mp3":
-                for fmt in reversed(info.get("formats", [])):
-                    if fmt.get("ext") == "mp4" and fmt.get("vcodec") != "none" and fmt.get("acodec") != "none":
-                        fsize = fmt.get("filesize") or fmt.get("filesize_approx") or 0
-                        if fmt.get("url") and (fsize == 0 or fsize < 47 * 1024 * 1024):
-                            direct_url = fmt["url"]
-                            break
+            if choice.isdigit():
+                for ch in info.get("choices", []):
+                    if ch["height"] == int(choice) and ch.get("url"):
+                        if ch["size"] == 0 or ch["size"] < 47 * 1024 * 1024:
+                            direct_url = ch["url"]
+                        elif ch["size"] >= 48 * 1024 * 1024:
+                            await bot.edit_message_text(
+                                chat_id=chat_id, message_id=status_mid,
+                                text=f"📦 <b>{choice}p File 50MB se badi hai!</b>\nNiche button se Direct Fast Download karein:",
+                                parse_mode=ParseMode.HTML,
+                                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📥 Direct Fast Download", url=ch["url"])], [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")]]),
+                            )
+                            return
 
-            cap = f"✅ <b>{html.escape(title[:80])}</b>\n\n🤖 @{BOT_USERNAME}"
-            if direct_url and mode != "mp3":
+            cap = f"✅ <b>{html.escape(title[:80])}</b>\n🤖 @{BOT_USERNAME}"
+            if direct_url:
                 try:
-                    sent = await bot.send_video(chat_id=chat_id, video=direct_url, caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True)
-                    STATS["downloads"] += 1
-                    if CACHE_COLL is not None and sent.video:
-                        await CACHE_COLL.update_one(
-                            {"cache_key": cache_key},
-                            {"$set": {"cache_key": cache_key, "file_id": sent.video.file_id, "title": title, "ts": time.time()}},
-                            upsert=True,
-                        )
+                    sent = await bot.send_video(chat_id, direct_url, caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True, reply_markup=fkb)
+                    eng.STATS["downloads"] += 1
+                    if eng.CACHE_COLL is not None and sent.video:
+                        await eng.CACHE_COLL.update_one({"cache_key": cache_key}, {"$set": {"cache_key": cache_key, "file_id": sent.video.file_id, "title": title, "ts": time.time()}}, upsert=True)
                     await bot.delete_message(chat_id, status_mid)
                     return
                 except Exception:
                     pass
 
+            try:
+                await bot.edit_message_text(chat_id=chat_id, message_id=status_mid, text=f"⚡ <b>Downloading ({choice})...</b>\n<code>▰▰▱▱▱</code>", parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+
+            await bot.send_chat_action(chat_id, ChatAction.UPLOAD_VIDEO if choice != "mp3" else ChatAction.UPLOAD_AUDIO)
+            h_val = int(choice) if choice.isdigit() else (480 if choice == "fast" else None)
             out_prefix = f"/tmp/tgdl_{user_id}_{int(time.time())}"
-            file_path, reason = await download_media_file(url, mode, out_prefix)
+            file_path, reason = await eng.download_exact_quality(url, h_val, choice == "mp3", out_prefix)
+
             if file_path and os.path.exists(file_path):
                 try:
-                    await bot.edit_message_text(chat_id=chat_id, message_id=status_mid, text="📤 <b>Telegram Par Upload Ho Raha Hai...</b>", parse_mode=ParseMode.HTML)
-                except Exception:
-                    pass
-                try:
                     with open(file_path, "rb") as f:
-                        if mode == "mp3":
-                            sent = await bot.send_audio(chat_id=chat_id, audio=f, title=title[:60], caption=cap, parse_mode=ParseMode.HTML)
+                        if choice == "mp3":
+                            sent = await bot.send_audio(chat_id, f, title=title[:60], caption=cap, parse_mode=ParseMode.HTML, reply_markup=fkb)
                             fid = sent.audio.file_id if sent.audio else None
                         else:
-                            sent = await bot.send_video(chat_id=chat_id, video=f, caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True)
+                            sent = await bot.send_video(chat_id, f, caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True, reply_markup=fkb)
                             fid = sent.video.file_id if sent.video else None
-                    STATS["downloads"] += 1
-                    if CACHE_COLL is not None and fid:
-                        await CACHE_COLL.update_one(
-                            {"cache_key": cache_key},
-                            {"$set": {"cache_key": cache_key, "file_id": fid, "title": title, "ts": time.time()}},
-                            upsert=True,
-                        )
-                    if USERS_COLL is not None:
-                        await USERS_COLL.update_one({"user_id": user_id}, {"$inc": {"total_dl": 1}})
+                    eng.STATS["downloads"] += 1
+                    if eng.CACHE_COLL is not None and fid:
+                        await eng.CACHE_COLL.update_one({"cache_key": cache_key}, {"$set": {"cache_key": cache_key, "file_id": fid, "title": title, "ts": time.time()}}, upsert=True)
+                    await eng.update_user_field(user_id, {}, inc={"total_dl": 1})
                     await bot.delete_message(chat_id, status_mid)
                 finally:
                     try:
@@ -431,295 +398,25 @@ async def process_video_download(bot, chat_id: int, status_mid: int, url: str, m
                     except Exception:
                         pass
             else:
-                if reason == "YT_BOT_CHECK":
-                    msg_txt = (
-                        "⚠️ <b>YouTube Ne Server IP Par Bot-Check Lagaya Hai!</b>\n\n"
-                        "• Instagram, Facebook, X, Pinterest, SoundCloud bina dikkat chal rahe hain.\n"
-                        "• <b>Owner Fix:</b> Owner Panel ➔ <code>🍪 Upload YT Cookies</code> me jaakar cookies.txt daal dein to YouTube 100% chalne lagega!"
-                    )
-                    await bot.edit_message_text(chat_id=chat_id, message_id=status_mid, text=msg_txt, parse_mode=ParseMode.HTML)
-                elif info and (info.get("url") or direct_url):
-                    dl_link = direct_url or info.get("url")
-                    await bot.edit_message_text(
-                        chat_id=chat_id, message_id=status_mid,
-                        text="📦 <b>File 50MB se badi hai!</b>\nNiche button se Direct Fast Download karein:",
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📥 Direct Fast Download", url=dl_link)]]),
-                    )
-                else:
-                    await bot.edit_message_text(
-                        chat_id=chat_id, message_id=status_mid,
-                        text=f"❌ <b>Download Fail Ho Gaya!</b>\nReason: <code>{html.escape(reason)}</code>",
-                        parse_mode=ParseMode.HTML,
-                    )
+                await notify_owner_error(bot, user_id, f"Downloader ({choice})", f"{url} -> {reason}")
+                user_msg = (
+                    "⚠️ <b>YouTube abhi server par verification maang raha hai.</b>\nAap <b>Instagram, Facebook, X, SoundCloud</b> try kar sakte hain ya Support ko batayein!"
+                    if reason == "YT_BOT_CHECK"
+                    else i18n.tr(lang, "err_friendly")
+                )
+                await bot.edit_message_text(chat_id=chat_id, message_id=status_mid, text=user_msg, parse_mode=ParseMode.HTML, reply_markup=fkb)
     finally:
         ACTIVE_USER_JOBS.discard(user_id)
 
 
-# ================= 2. BULLETPROOF AI ENGINE (GEMINI 3.x/4 + GROQ FALLBACK) =================
-
-async def ask_ai(prompt: str, image_bytes: bytes | None = None) -> tuple[str, bool, str]:
-    """
-    Returns (response_text, success_bool, provider_used)
-    Automatically tries active Gemini Dec 2026 models, then falls back to Groq API!
-    """
-    errors_log = []
-
-    # 1. Try Gemini API (Auto-fallback across current active models)
-    if GEMINI_API_KEY:
-        seen = set()
-        models_to_try = []
-        for m in GEMINI_FALLBACK_MODELS:
-            if m and m not in seen:
-                seen.add(m)
-                models_to_try.append(m)
-
-        parts = [{"text": prompt}]
-        if image_bytes:
-            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(image_bytes).decode()}})
-        payload = {"contents": [{"parts": parts}]}
-
-        async with ClientSession(timeout=ClientTimeout(total=30)) as sess:
-            for model_name in models_to_try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-                try:
-                    async with sess.post(url, json=payload) as resp:
-                        body = await resp.json(content_type=None)
-                        if resp.status == 200:
-                            try:
-                                txt = body["candidates"][0]["content"]["parts"][0]["text"]
-                                STATS["ai_queries"] += 1
-                                return txt, True, f"Gemini ({model_name})"
-                            except Exception:
-                                errors_log.append(f"{model_name}: Empty response")
-                        else:
-                            err_msg = body.get("error", {}).get("message", f"HTTP {resp.status}")
-                            errors_log.append(f"{model_name}: {err_msg[:80]}")
-                            if "API_KEY_INVALID" in str(body) or "API key not valid" in err_msg:
-                                break
-                except Exception as e:
-                    errors_log.append(f"{model_name}: {str(e)[:50]}")
-
-    # 2. Try Groq Free API Fallback (Text queries)
-    if GROQ_API_KEY and image_bytes is None:
-        groq_url = "https://api.groq.com/openai/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-        payload = {
-            "model": "llama-3.3-70b-versatile",
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 1500,
-        }
-        try:
-            async with ClientSession(timeout=ClientTimeout(total=25)) as sess:
-                async with sess.post(groq_url, headers=headers, json=payload) as resp:
-                    data = await resp.json(content_type=None)
-                    if resp.status == 200:
-                        txt = data["choices"][0]["message"]["content"]
-                        STATS["ai_queries"] += 1
-                        return txt, True, "Groq (Llama 3.3 70B)"
-                    errors_log.append(f"Groq: {data.get('error', {}).get('message', resp.status)}")
-        except Exception as e:
-            errors_log.append(f"Groq: {str(e)[:50]}")
-
-    if not GEMINI_API_KEY and not GROQ_API_KEY:
-        return "⚠️ Admin ne abhi `GEMINI_API_KEY` ya `GROQ_API_KEY` Render me set nahi kiya hai!", False, "None"
-
-    return "❌ AI Error:\n" + "\n".join(errors_log[:3]), False, "Failed"
-
-
-async def publish_seo_page(title: str, body_text: str, category: str = "Knowledge") -> str | None:
-    if SEO_COLL is None:
-        return None
-    slug_base = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50] or "post"
-    slug = f"{slug_base}-{int(time.time()) % 10000}"
-    await SEO_COLL.insert_one({
-        "slug": slug, "title": title[:120], "body": body_text[:6500],
-        "category": category, "ts": time.time(),
-    })
-    return f"{SITE_URL}/p/{slug}"
-
-
-async def scan_scam_url(url: str) -> str:
-    parsed = urlparse(url)
-    domain = parsed.netloc.lower()
-    final_url, status_code, ssl_ok, warnings = url, 0, url.startswith("https://"), []
-    try:
-        async with ClientSession(timeout=ClientTimeout(total=10)) as sess:
-            async with sess.get(url, allow_redirects=True) as r:
-                status_code = r.status
-                final_url = str(r.url)
-                if not final_url.startswith("https://"):
-                    ssl_ok = False
-    except Exception as e:
-        warnings.append(f"Site unreachable ({str(e)[:35]})")
-
-    if not ssl_ok:
-        warnings.append("No HTTPS SSL Security")
-    if any(x in domain for x in ("xyz", "top", "click", "tk", "ml", "gq", "free", "offer", "bonus", "kyc")):
-        warnings.append("Shady / Scam-style Domain")
-    if final_url != url:
-        warnings.append(f"Redirects to: {urlparse(final_url).netloc}")
-    if url.lower().endswith(".apk"):
-        warnings.append("Direct APK Download (Malware Risk!)")
-
-    verdict = "🟢 SAFE LAG RAHI HAI" if not warnings else ("🔴 KHATARNAK / SCAM CHANCE!" if len(warnings) >= 2 else "🟡 SHAKKI LINK — SAVDHAAN")
-    return (
-        f"🛡️ <b>SCAM X-RAY REPORT</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"• <b>Faisla:</b> {verdict}\n"
-        f"• <b>Domain:</b> <code>{html.escape(domain)}</code>\n"
-        f"• <b>SSL:</b> {'✅ Secure' if ssl_ok else '❌ Unsafe'} | Status: <code>{status_code}</code>\n"
-        f"• <b>Details:</b>\n" + ("\n".join(f"  ⚠️ {html.escape(w)}" for w in warnings) if warnings else "  ✅ Koi khatarnaak red flag nahi mila.")
-    )
-
-
-# ================= 3. CYBER-CAFE FILE TOOLS =================
-
-def _compress_to_target_kb(img_bytes: bytes, target_kb: int) -> bytes:
-    img = Image.open(BytesIO(img_bytes))
-    if img.mode in ("RGBA", "P"):
-        img = img.convert("RGB")
-    target_bytes = target_kb * 1024
-    for scale in (1.0, 0.85, 0.70, 0.55, 0.40, 0.25):
-        work = img if scale == 1.0 else img.resize((max(100, int(img.width * scale)), max(100, int(img.height * scale))), Image.Resampling.LANCZOS)
-        low, high, best_buf = 10, 95, None
-        while low <= high:
-            mid = (low + high) // 2
-            buf = BytesIO()
-            work.save(buf, format="JPEG", quality=mid, optimize=True)
-            if buf.tell() <= target_bytes:
-                best_buf = buf.getvalue()
-                low = mid + 1
-            else:
-                high = mid - 1
-        if best_buf:
-            return best_buf
-    buf = BytesIO()
-    img.resize((300, 300)).save(buf, format="JPEG", quality=20, optimize=True)
-    return buf.getvalue()
-
-
-def _make_passport_a4_pdf(img_bytes: bytes) -> bytes:
-    src = Image.open(BytesIO(img_bytes)).convert("RGB")
-    cropped = ImageOps.fit(src, (413, 531), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
-    bordered = ImageOps.expand(cropped, border=4, fill="black")
-    a4 = Image.new("RGB", (2480, 3508), "white")
-    bw, bh = bordered.size
-    for row in range(3):
-        for col in range(4):
-            a4.paste(bordered, (260 + col * (bw + 90), 260 + row * (bh + 90)))
-    out = BytesIO()
-    a4.save(out, format="PDF", resolution=300.0)
-    return out.getvalue()
-
-
-def _make_camscan_pdf(img_bytes: bytes) -> bytes:
-    src = Image.open(BytesIO(img_bytes)).convert("L")
-    bright = ImageEnhance.Brightness(ImageEnhance.Contrast(src).enhance(1.9)).enhance(1.15)
-    out = BytesIO()
-    bright.convert("RGB").save(out, format="PDF", resolution=200.0)
-    return out.getvalue()
-
-
-def _extract_pdf_text(pdf_bytes: bytes) -> str:
-    reader = PdfReader(BytesIO(pdf_bytes))
-    return "\n".join(p.extract_text() or "" for p in reader.pages[:6])[:7000]
-
-
-async def create_shortener_reward_link(user_id: int) -> str | None:
-    if not SHORTENER_API or CLAIMS_COLL is None:
-        return None
-    token = secrets.token_urlsafe(8)
-    await CLAIMS_COLL.insert_one({"token": token, "user_id": user_id, "used": False, "ts": time.time()})
-    claim_url = f"{SITE_URL}/claim/{token}"
-    api_call = SHORTENER_API.replace("{url}", quote(claim_url, safe=""))
-    try:
-        async with ClientSession(timeout=ClientTimeout(total=10)) as sess:
-            async with sess.get(api_call) as r:
-                data = await r.json(content_type=None)
-                return data.get("shortenedUrl") or data.get("short_url") or data.get("link") or claim_url
-    except Exception:
-        return claim_url
-
-
-# ================= PREMIUM USER & OWNER UI BUILDERS =================
-
-def build_hub_menu(user: dict) -> tuple[str, InlineKeyboardMarkup]:
-    uid = user.get("user_id", 0)
-    pro = is_pro(user)
-    cred = "♾️ Unlimited (VIP)" if pro else f"⚡ {user.get('credits', 0)} Credits"
-    disc = user.get("discount", 0)
-    disc_txt = f" • 🎟️ {disc}% OFF" if disc > 0 and not pro else ""
-
-    text = (
-        f"✦ <b>TG-SUPERHUB PRO — ALL-IN-ONE STUDIO</b> ✦\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"◈ <b>User</b>    : {html.escape(user.get('name') or 'Friend')} (<code>{uid}</code>)\n"
-        f"◈ <b>Plan</b>    : {'👑 PRO VIP PASS' if pro else '🆓 Free Plan'}{disc_txt}\n"
-        f"◈ <b>Balance</b> : <b>{cred}</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"👇 <i>Koi bhi Video Link seedha bhejein, ya niche se feature chunein:</i>"
-    )
-    kb = [
-        [
-            InlineKeyboardButton("🎬 Download Center", callback_data="hub:dl"),
-            InlineKeyboardButton("🧠 AI & Scam X-Ray", callback_data="hub:ai"),
-        ],
-        [
-            InlineKeyboardButton("🎓 Career, Govt & Quiz", callback_data="hub:career"),
-            InlineKeyboardButton("📡 Creator & TG SEO", callback_data="hub:creator"),
-        ],
-        [
-            InlineKeyboardButton("📄 Cyber-Cafe Tools", callback_data="hub:file"),
-            InlineKeyboardButton("🌐 Google SEO Site", url=SITE_URL),
-        ],
-        [
-            InlineKeyboardButton("💎 Pro Pass Plans", callback_data="hub:pro"),
-            InlineKeyboardButton("🎁 Refer & Earn", callback_data="hub:ref"),
-        ],
-        [
-            InlineKeyboardButton("👤 My Profile & Guide", callback_data="hub:prof"),
-        ],
-    ]
-    if uid == OWNER_ID:
-        kb.append([InlineKeyboardButton("👑 OWNER CONTROL CENTER", callback_data="hub:admin")])
-    return text, InlineKeyboardMarkup(kb)
-
-
-def build_pro_menu(user: dict) -> tuple[str, InlineKeyboardMarkup]:
-    disc = user.get("discount", 0)
-    lines = [
-        "💎 <b>PRO VIP PASS — UNLIMITED POWER</b>",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
-        "✅ Unlimited Fast Video, Song & Direct Downloads",
-        "✅ Unlimited AI Research, Photo Doubt & ATS Resume",
-        "✅ Priority Queue (Zero Waiting!)",
-        "✅ Unlimited Exam Form KB & Passport Sheet PDFs",
-        "",
-        f"💳 <b>UPI ID:</b> <code>{html.escape(UPI_ID)}</code>",
-    ]
-    if disc > 0:
-        lines.append(f"🎟️ <b>Applied Coupon:</b> <code>{disc}% DISCOUNT ACTIVE!</code>")
-    lines.append("\nNiche apna Plan select karein:")
-
-    kb = []
-    for pid, pinfo in PLANS.items():
-        final_p = max(1, int(pinfo["price"] * (100 - disc) / 100))
-        kb.append([InlineKeyboardButton(f"👑 {pinfo['label']} — ₹{final_p}", callback_data=f"pro:buy:{pid}")])
-    kb.append([
-        InlineKeyboardButton("🎟️ Apply Coupon", callback_data="pro:coup"),
-        InlineKeyboardButton("◀️ Main Menu", callback_data="hub:main"),
-    ])
-    return "\n".join(lines), InlineKeyboardMarkup(kb)
-
-
-# ================= COMMANDS & CALLBACKS =================
+# ================= COMMANDS =================
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user:
         return
     PENDING_INPUT.pop(user.id, None)
+    AI_HISTORY.pop(user.id, None)
     QUIZ_STATE.pop(user.id, None)
 
     ref_by = 0
@@ -729,17 +426,17 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-    u, is_new = await get_or_create_user(user.id, user.first_name or "", user.username or "", ref_by)
+    u, is_new = await eng.get_or_create_user(user.id, user.first_name or "", user.username or "", ref_by)
     if is_new and ref_by and ref_by != user.id:
         try:
-            await context.bot.send_message(ref_by, f"🎉 <b>Referral Bonus!</b> {html.escape(user.first_name or 'Dost')} ne join kiya — aapko <b>+10 Credits</b> mile!", parse_mode=ParseMode.HTML)
+            await context.bot.send_message(ref_by, f"🎉 <b>Referral Bonus!</b> {html.escape(user.first_name or 'Dost')} ne join kiya — <b>+10 Credits</b> mile!", parse_mode=ParseMode.HTML)
         except Exception:
             pass
 
-    if not await check_force_sub(context.bot, user.id):
+    if not await check_force_sub_fast(context.bot, user.id):
         ch_url = f"https://t.me/{FORCE_SUB_CHANNEL.lstrip('@')}"
         await update.message.reply_text(
-            "🔒 <b>Bot Use Karne Ke Liye Hamara Channel Join Karein!</b>",
+            "🔒 <b>Bot Use Karne Ke Liye Channel Join Karein!</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("📢 Join Official Channel", url=ch_url)],
@@ -748,9 +445,42 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if not u.get("lang"):
+        txt, mk = build_lang_menu(is_first=True)
+        await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=mk)
+        return
+
     text, mk = build_hub_menu(u)
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk, disable_web_page_preview=True)
 
+
+async def cmd_shortcut(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    await eng.get_or_create_user(user.id, user.first_name or "")
+    cmd = update.message.text.split()[0].lstrip("/").lower()
+
+    if cmd == "ai":
+        PENDING_INPUT[user.id] = {"action": "ai:chat"}
+        await update.message.reply_text(
+            "🤖 <b>AI CHAT MODE ON!</b>\nKuch bhi puchho (Text / Photo / PDF) — bilkul ChatGPT ki tarah lagatar baatein karo!",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🚪 Exit AI Chat", callback_data="hub:main")]]),
+        )
+    elif cmd == "dl":
+        await update.message.reply_text("🎬 Koi bhi Video Link bhejo ya option chuno:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎵 Song Search", callback_data="dl:sng"), InlineKeyboardButton("🏠 Main Menu", callback_data="hub:main")]]))
+    elif cmd == "quiz":
+        PENDING_INPUT[user.id] = {"action": "qz:topic"}
+        await update.message.reply_text("🎯 Kis topic par Quiz khelna hai? (e.g. <code>SSC Maths, Polity, Python</code>):", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main Menu", callback_data="hub:main")]]))
+    elif cmd == "tools":
+        await update.message.reply_text("🧰 <b>Smart Tools</b>:", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🗜️ KB Photo", callback_data="fl:kb:50"), InlineKeyboardButton("🎙️ AI Voice MP3", callback_data="fl:tts")], [InlineKeyboardButton("🏠 Main Menu", callback_data="hub:main")]]))
+    elif cmd == "support":
+        PENDING_INPUT[user.id] = {"action": "sup:send"}
+        await update.message.reply_text("🆘 Apni problem ya message likh kar bhejo (screenshot bhi bhej sakte ho) — seedha Owner ke paas jayega:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel", callback_data="hub:main")]]))
+
+
+# ================= CALLBACK HANDLER =================
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -758,6 +488,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     uid = query.from_user.id
     data = query.data
+    u, _ = await eng.get_or_create_user(uid, query.from_user.first_name or "")
+    lang = u.get("lang") or "hinglish"
     answered = False
 
     async def ans(txt=None, alert=False):
@@ -770,9 +502,22 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
 
     try:
+        if data.startswith("lang:set:"):
+            chosen_lang = data.split(":")[2]
+            await eng.update_user_field(uid, {"lang": chosen_lang})
+            u["lang"] = chosen_lang
+            await ans(f"✅ Language set: {i18n.LANGUAGES.get(chosen_lang, chosen_lang)}")
+            text, mk = build_hub_menu(u)
+            await safe_edit(query, text, mk)
+            return
+
+        if data == "hub:lang":
+            txt, mk = build_lang_menu(is_first=False)
+            await safe_edit(query, txt, mk)
+            return
+
         if data == "fsub:check":
-            if await check_force_sub(context.bot, uid):
-                u, _ = await get_or_create_user(uid)
+            if await check_force_sub_fast(context.bot, uid):
                 text, mk = build_hub_menu(u)
                 await safe_edit(query, text, mk)
             else:
@@ -781,266 +526,502 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if data == "hub:main":
             PENDING_INPUT.pop(uid, None)
+            AI_HISTORY.pop(uid, None)
             QUIZ_STATE.pop(uid, None)
-            u, _ = await get_or_create_user(uid)
+            MERGE_BUF.pop(uid, None)
             text, mk = build_hub_menu(u)
             await safe_edit(query, text, mk)
             return
 
         if data == "hub:prof":
-            u, _ = await get_or_create_user(uid)
-            pro = is_pro(u)
-            exp = time.strftime("%d-%b-%Y", time.localtime(u.get("pro_until", 0))) if pro and uid != OWNER_ID else ("Lifetime Owner" if uid == OWNER_ID else "Free")
+            pro = eng.is_pro(u, OWNER_ID)
+            exp = time.strftime("%d-%b-%Y", time.localtime(u.get("pro_until", 0))) if pro and uid != OWNER_ID else ("Owner" if uid == OWNER_ID else "Free")
             await safe_edit(
                 query,
-                f"👤 <b>MY PROFILE & GUIDE</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"• Name: <b>{html.escape(u.get('name') or 'User')}</b>\n"
-                f"• User ID: <code>{uid}</code>\n"
+                f"👤 <b>MY PROFILE</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• Name: <b>{html.escape(u.get('name') or 'User')}</b> (<code>{uid}</code>)\n"
+                f"• Language: <b>{i18n.LANGUAGES.get(lang, lang)}</b>\n"
                 f"• Plan: <b>{'👑 PRO VIP' if pro else '🆓 Free'}</b> (Expiry: <code>{exp}</code>)\n"
-                f"• Credits Left: <b>{'♾️ Unlimited' if pro else u.get('credits', 0)}</b>\n"
-                f"• Total Downloads: <b>{u.get('total_dl', 0)}</b> | Referrals: <b>{u.get('referrals', 0)}</b>\n\n"
-                f"<b>📖 Kaise Use Karein:</b>\n"
-                f"• Video/Reels ke liye bas seedha link paste karein.\n"
-                f"• Song search ke liye '🎬 Download Center ➔ 🎵 Song Finder' dabao.\n"
-                f"• Har AI/File action par sirf 1 Credit lagta hai (Pro me sab Unlimited!).",
-                InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Main Menu", callback_data="hub:main")]]),
+                f"• Credits: <b>{'♾️ Unlimited' if pro else u.get('credits', 0)}</b>\n"
+                f"• Downloads: <b>{u.get('total_dl', 0)}</b> | Referrals: <b>{u.get('referrals', 0)}</b>",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🌐 Change Language", callback_data="hub:lang")], [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")]]),
             )
             return
 
-        # --- Download Center (Expanded Options!) ---
+        if data == "sup:ask":
+            PENDING_INPUT[uid] = {"action": "sup:send"}
+            await safe_edit(
+                query,
+                "🆘 <b>INSTANT HELP & SUPPORT</b>\n\n"
+                "Aapko jo bhi problem aa rahi hai (ya koi naya feature chahiye), apna message ya screenshot yahin bhejein — seedha Admin ko mil jayega aur wapas yahin reply aayega!",
+                InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:main")]]),
+            )
+            return
+
+        if data.startswith("sup:rep:") and uid == OWNER_ID:
+            target_uid = int(data.split(":")[2])
+            PENDING_INPUT[uid] = {"action": "adm:reply_user", "target_uid": target_uid}
+            await safe_edit(query, f"💬 User <code>{target_uid}</code> ko bhejne ke liye apna reply likhein:", InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel", callback_data="hub:adm")]]))
+            return
+
+        # --- Download Studio ---
         if data == "hub:dl":
             await safe_edit(
                 query,
-                "🎬 <b>ALL-IN-ONE DOWNLOAD CENTER</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "<b>Supported Platforms:</b>\n"
-                "Instagram Reels/Posts • YouTube • Facebook • X (Twitter) • Pinterest • Reddit • Threads • SoundCloud • Direct MP4/PDF\n\n"
-                "👇 <b>Option Chunein (ya seedha Link paste karein):</b>",
+                "🎬 <b>ALL-IN-ONE DOWNLOAD STUDIO</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "• <b>Video/Reels/Shorts:</b> Insta, FB, X, YT, Pinterest, Reddit (Real Available Qualities ke saath!)\n"
+                "• <b>Song Finder:</b> Naam likh kar seedha MP3 download!\n"
+                "• <b>HD Thumbnail & Direct URL Uploader</b>",
                 InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🎥 Paste Video / Reel Link", callback_data="dl:vid"), InlineKeyboardButton("🎵 Song Search (MP3)", callback_data="dl:song")],
-                    [InlineKeyboardButton("🖼️ HD Thumbnail Grabber", callback_data="dl:thumb_ask"), InlineKeyboardButton("🔗 Direct File URL Upload", callback_data="dl:direct")],
-                    [InlineKeyboardButton("◀️ Main Menu", callback_data="hub:main")],
+                    [InlineKeyboardButton("🎥 Video / Reel Link", callback_data="dl:vid"), InlineKeyboardButton("🎵 Song Search (MP3)", callback_data="dl:sng")],
+                    [InlineKeyboardButton("🖼️ HD Thumbnail", callback_data="dl:th"), InlineKeyboardButton("🔗 Direct File URL", callback_data="dl:dir")],
+                    [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
                 ]),
             )
             return
 
-        if data in ("dl:vid", "dl:song", "dl:thumb_ask", "dl:direct"):
+        if data in ("dl:vid", "dl:sng", "dl:th", "dl:dir"):
             PENDING_INPUT[uid] = {"action": data}
             prompts = {
-                "dl:vid": "🎥 Kisi bhi platform (Insta/FB/X/YT/Pinterest) ka <b>Video Link</b> paste karein:",
-                "dl:song": "🎵 Gane ka naam likhein (Example: <code>Kesariya Arijit Singh</code>) — main turant search karke MP3 dunga:",
-                "dl:thumb_ask": "🖼️ YouTube ya Instagram post ka link bhejein — main uska <b>HD Thumbnail</b> nikal dunga:",
-                "dl:direct": "🔗 Kisi bhi Direct <code>.mp4 / .mp3 / .pdf / .zip</code> file ka URL bhejein (max 45MB):",
+                "dl:vid": "🎥 Video/Reel ka Link paste karein — main available qualities dikhaunga:",
+                "dl:sng": "🎵 Gane ka naam likhein (Example: <code>Tum Hi Ho Arijit</code>):",
+                "dl:th": "🖼️ YouTube/Insta post ka link bhejein (HD Thumbnail ke liye):",
+                "dl:dir": "🔗 Direct file URL (<code>.mp4 / .pdf / .mp3 / .zip</code>) bhejein (max 45MB):",
             }
-            await safe_edit(query, prompts[data], cancel_kb("hub:dl"))
+            await safe_edit(query, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:dl")]]))
             return
 
-        if data.startswith("dl:"):
-            _, mode, h = data.split(":", 2)
-            url = URL_STORE.get(h)
+        if data.startswith("dl:do:"):
+            _, _, h, choice = data.split(":", 3)
+            url = eng.URL_STORE.get(h)
             if not url:
                 await ans("❌ Link expire ho gaya, dobara bhejo!", alert=True)
                 return
             if uid in ACTIVE_USER_JOBS:
                 await ans("⏳ Aapka ek download pehle se chal raha hai!", alert=True)
                 return
-            ok, rem = await consume_credit(uid, 1)
+            ok, rem = await eng.consume_credit(uid, OWNER_ID, 1)
             if not ok:
-                await ans("❌ Credits khatam! Refer karein ya Pro Pass lein.", alert=True)
+                await ans(i18n.tr(lang, "no_credits"), alert=True)
                 return
             ACTIVE_USER_JOBS.add(uid)
-            await ans("🚀 Added to Fast Queue!")
-            await safe_edit(query, f"🚀 <b>Download Shuru Ho Raha Hai...</b> (Credits left: {rem})")
-            asyncio.create_task(process_video_download(context.bot, uid, query.message.message_id, url, mode, uid))
+            await ans("🚀 Download Started!")
+            await safe_edit(query, f"⚡ <b>Downloading ({choice})...</b>\n<code>▰▱▱▱▱</code> (Credits left: {rem})")
+            asyncio.create_task(run_video_download(context.bot, uid, query.message.message_id, url, choice, uid, lang))
             return
 
-        # --- AI & Scam X-Ray ---
+        # --- AI Studio ---
         if data == "hub:ai":
             await safe_edit(
                 query,
-                "🧠 <b>AI SUPER STUDIO & SCAM X-RAY</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "• <b>AI Deep Research:</b> Koi bhi sawal puchho — detailed Hinglish jawab + Google SEO link!\n"
-                "• <b>Photo Doubt Solver:</b> Maths/Science/Coding question ki photo bhejo!\n"
-                "• <b>Viral Hook Writer:</b> Reels/YT ke liye captions & hashtags!\n"
-                "• <b>Scam X-Ray:</b> Kisi bhi shakki link ka safety check!",
+                "🤖 <b>AI SUPER STUDIO (ChatGPT + Gemini Style)</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "• <b>Continuous AI Chat:</b> Lagatar baatein/sawal karein (Text, Photo, PDF sab padhta hai!)\n"
+                "• <b>Clean Formatting + 1-Tap PDF Download</b>\n"
+                "• <b>Viral Hook Writer & Scam Link X-Ray</b>",
                 InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🔎 AI Deep Research", callback_data="ai:ask"), InlineKeyboardButton("📸 Photo Doubt Solver", callback_data="ai:doubt")],
+                    [InlineKeyboardButton("💬 Start AI Chat (Continuous)", callback_data="ai:chat")],
                     [InlineKeyboardButton("✍️ Viral Hook/Caption", callback_data="ai:writer"), InlineKeyboardButton("🛡️ Scam Link X-Ray", callback_data="ai:scam")],
-                    [InlineKeyboardButton("◀️ Main Menu", callback_data="hub:main")],
+                    [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
                 ]),
             )
             return
 
-        if data in ("ai:ask", "ai:doubt", "ai:writer", "ai:scam"):
-            PENDING_INPUT[uid] = {"action": data}
-            prompts = {
-                "ai:ask": "🔎 Apna sawal ya topic likho — main deep research karke Hinglish me jawab dunga:",
-                "ai:doubt": "📸 Kisi bhi sawal ki <b>Photo</b> bhejo — main 5 second me step-by-step solve karunga!",
-                "ai:writer": "✍️ Apna video/post topic likho — main Viral Hooks, Caption aur Hashtags likh ke dunga:",
-                "ai:scam": "🛡️ Koi bhi shakki link (https://...) bhejo — main 3 second me Fake/Safe check karunga:",
-            }
-            await safe_edit(query, prompts[data], cancel_kb("hub:ai"))
-            return
-
-        # --- Career, Govt Schemes & Quiz ---
-        if data == "hub:career":
+        if data == "ai:chat":
+            PENDING_INPUT[uid] = {"action": "ai:chat"}
+            AI_HISTORY[uid] = []
             await safe_edit(
                 query,
-                "🎓 <b>CAREER, SARKARI SCHEMES & STUDY HUB</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "• <b>Govt Scheme Finder:</b> Apni age/state batao, eligible yojana/loan jano.\n"
-                "• <b>ATS Resume Checker:</b> Apna Resume PDF bhejo, ATS score & fixes pao.\n"
-                "• <b>Live Topic Quiz:</b> Kisi bhi subject ka instant MCQ test khelo!",
+                f"🤖 <b>AI CHAT ACTIVE ({i18n.LANGUAGES.get(lang, lang)})</b>\n\n"
+                "Koi bhi <b>Sawal likhein</b>, <b>Question ki Photo bhejein</b>, ya <b>PDF bhejein</b> — main bilkul ChatGPT/Gemini ki tarah saaf jawab dunga!\n"
+                "<i>(Baat khatam hone par '🚪 Exit Chat' dabao.)</i>",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🚪 Exit Chat", callback_data="hub:main")]]),
+            )
+            return
+
+        if data == "ai:pdf":
+            last = LAST_AI_OUTPUT.get(uid)
+            if not last:
+                await ans("❌ Koi recent AI answer nahi mila!", alert=True)
+                return
+            await ans("📄 Creating Clean PDF...")
+            pdf_bytes = await asyncio.to_thread(eng._make_clean_text_pdf, last[0], last[1])
+            bio = BytesIO(pdf_bytes)
+            bio.name = "AI_Notes_Answer.pdf"
+            await context.bot.send_document(uid, bio, caption="📄 <b>Clean AI Answer PDF Ready!</b>", parse_mode=ParseMode.HTML)
+            return
+
+        if data in ("ai:writer", "ai:scam"):
+            PENDING_INPUT[uid] = {"action": data}
+            txt = "✍️ Video/Post ka topic likhein — Viral Hooks, Caption & Hashtags banaunga:" if data == "ai:writer" else "🛡️ Koi bhi shakki link (https://...) bhejein — Fake/Safe X-Ray report dunga:"
+            await safe_edit(query, txt, InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:ai")]]))
+            return
+
+        # --- Study, Custom Quiz & Govt ---
+        if data == "hub:car":
+            await safe_edit(
+                query,
+                "🎓 <b>STUDY, CUSTOM QUIZ & CAREER HUB</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "• <b>Custom Quiz Builder:</b> Apni marzi ka Topic, Question Count (5–20) aur Level chuno!\n"
+                "• <b>Govt Scheme Finder & ATS Resume Fixer</b>",
                 InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🏛️ Govt Scheme Finder", callback_data="car:scheme"), InlineKeyboardButton("📄 AI ATS Resume Fix", callback_data="car:ats")],
-                    [InlineKeyboardButton("🎯 Live Topic Quiz (PYQ)", callback_data="car:quiz"), InlineKeyboardButton("◀️ Main Menu", callback_data="hub:main")],
+                    [InlineKeyboardButton("🎯 Custom Quiz Builder", callback_data="car:quiz")],
+                    [InlineKeyboardButton("🏛️ Govt Scheme Finder", callback_data="car:scheme"), InlineKeyboardButton("📄 ATS Resume Fix", callback_data="car:ats")],
+                    [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
                 ]),
             )
             return
 
-        if data in ("car:scheme", "car:ats", "car:quiz"):
-            PENDING_INPUT[uid] = {"action": data}
-            prompts = {
-                "car:scheme": "🏛️ Apni details 1 line me likho (jaise: <code>Age 24, UP, Business ya Student, OBC</code>):",
-                "car:ats": "📄 Apna <b>Resume PDF</b> upload karo (ya text paste karo):",
-                "car:quiz": "🎯 Kis topic ka Quiz khelna hai? (jaise: <code>SSC Maths, Polity, Python</code>):",
-            }
-            await safe_edit(query, prompts[data], cancel_kb("hub:career"))
+        if data == "car:quiz":
+            PENDING_INPUT[uid] = {"action": "qz:topic"}
+            await safe_edit(
+                query,
+                "🎯 <b>CUSTOM QUIZ BUILDER (Step 1/3)</b>\n\n"
+                "Kis Topic par Quiz banana hai? Likhein (jaise: <code>SSC Maths, Indian Polity, Python, Current Affairs</code>):",
+                InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:car")]]),
+            )
             return
 
-        if data.startswith("qz:"):
+        if data.startswith("qz:cnt:"):
+            cnt = int(data.split(":")[2])
+            qdata = QUIZ_STATE.get(uid, {})
+            qdata["count"] = cnt
+            QUIZ_STATE[uid] = qdata
+            await safe_edit(
+                query,
+                f"🎯 <b>Difficulty Level Chunein (Step 3/3)</b>\nTopic: <b>{html.escape(qdata.get('topic', ''))}</b> | Questions: <b>{cnt}</b>",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🟢 Easy", callback_data="qz:dif:Easy"), InlineKeyboardButton("🟡 Medium", callback_data="qz:dif:Medium"), InlineKeyboardButton("🔴 Hard (Exam)", callback_data="qz:dif:Hard")],
+                    [InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:car")],
+                ]),
+            )
+            return
+
+        if data.startswith("qz:dif:"):
+            diff = data.split(":")[2]
+            qdata = QUIZ_STATE.get(uid, {})
+            topic = qdata.get("topic", "General Knowledge")
+            cnt = qdata.get("count", 5)
+
+            ok, _ = await eng.consume_credit(uid, OWNER_ID, 1)
+            if not ok:
+                await ans(i18n.tr(lang, "no_credits"), alert=True)
+                return
+
+            await ans("🎯 Generating Quiz...")
+            loader = SmoothLoader(query.message)
+            loader.set_stage(f"Creating {cnt} {diff} Questions...", 25)
+            try:
+                raw, ok_ai, _ = await eng.ask_ai(
+                    f'Create {cnt} {diff}-level multiple-choice questions on "{topic}". {i18n.ai_lang_instruction(lang)} '
+                    f'Return ONLY valid JSON array, no markdown: [{{"q":"question","opts":["A","B","C","D"],"ans":0,"exp":"1-line explanation"}}]'
+                )
+            finally:
+                loader.stop()
+
+            if not ok_ai:
+                await notify_owner_error(context.bot, uid, "Quiz AI", raw)
+                await safe_edit(query, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "car:quiz"))
+                return
+
+            clean_json = re.sub(r"```json|```", "", raw).strip()
+            try:
+                qs = json.loads(clean_json)
+                QUIZ_STATE[uid] = {"topic": topic, "questions": qs, "score": 0, "wrong": []}
+                q0 = qs[0]
+                kb = [[InlineKeyboardButton(f"{chr(65+i)}. {opt[:42]}", callback_data=f"qz:ans:0:{i}:{q0['ans']}")] for i, opt in enumerate(q0["opts"][:4])]
+                kb.append([InlineKeyboardButton("🚪 Quit Quiz", callback_data="hub:car")])
+                await safe_edit(query, f"🎯 <b>Q1/{len(qs)} ({diff}):</b>\n\n{html.escape(q0['q'])}", InlineKeyboardMarkup(kb))
+            except Exception as e:
+                await notify_owner_error(context.bot, uid, "Quiz Parse", str(e))
+                await safe_edit(query, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "car:quiz"))
+            return
+
+        if data.startswith("qz:ans:"):
             _, idx_s, chosen_s, corr_s = data.split(":")
             idx, chosen, corr = int(idx_s), int(chosen_s), int(corr_s)
             qstate = QUIZ_STATE.get(uid)
             if not qstate or idx >= len(qstate["questions"]):
-                await ans("Quiz expire ho gaya! Naya start karein.", alert=True)
+                await ans("Quiz expire ho gaya!", alert=True)
                 return
             qitem = qstate["questions"][idx]
             if chosen == corr:
                 qstate["score"] += 1
-                await ans("✅ Sahi Jawab!", alert=False)
+                await ans("✅ Bilkul Sahi!")
             else:
-                await ans(f"❌ Galat! Sahi tha: {qitem['opts'][corr]}", alert=True)
+                qstate["wrong"].append(f"Q{idx+1}: {qitem['q']}\n✅ Sahi: {qitem['opts'][corr]}")
+                await ans(f"❌ Galat! Sahi: {qitem['opts'][corr]}", alert=True)
 
             next_idx = idx + 1
             if next_idx < len(qstate["questions"]):
                 nq = qstate["questions"][next_idx]
-                kb = [[InlineKeyboardButton(f"{chr(65+i)}. {opt[:45]}", callback_data=f"qz:{next_idx}:{i}:{nq['ans']}")] for i, opt in enumerate(nq["opts"][:4])]
-                await safe_edit(
-                    query,
-                    f"🎯 <b>Q{next_idx+1}/{len(qstate['questions'])}:</b> {html.escape(nq['q'])}\n\n<i>Pichhla: {html.escape(qitem.get('exp', ''))}</i>",
-                    InlineKeyboardMarkup(kb),
-                )
+                kb = [[InlineKeyboardButton(f"{chr(65+i)}. {opt[:42]}", callback_data=f"qz:ans:{next_idx}:{i}:{nq['ans']}")] for i, opt in enumerate(nq["opts"][:4])]
+                kb.append([InlineKeyboardButton("🚪 Quit Quiz", callback_data="hub:car")])
+                await safe_edit(query, f"🎯 <b>Q{next_idx+1}/{len(qstate['questions'])}:</b>\n\n{html.escape(nq['q'])}\n\n<i>Pichhla Info: {html.escape(qitem.get('exp', ''))}</i>", InlineKeyboardMarkup(kb))
             else:
                 tot, sc = len(qstate["questions"]), qstate["score"]
+                wrong_txt = "\n\n".join(qstate["wrong"][:6]) or "🎉 Saare jawab sahi the!"
+                full_summary = "\n\n".join(f"Q{i+1}: {x['q']}\nAns: {x['opts'][x['ans']]}\nExp: {x.get('exp','')}" for i, x in enumerate(qstate["questions"]))
+                LAST_AI_OUTPUT[uid] = (f"Quiz: {qstate.get('topic', 'Study')}", full_summary)
                 QUIZ_STATE.pop(uid, None)
                 await safe_edit(
                     query,
-                    f"🏆 <b>QUIZ COMPLETE!</b>\n\nAapka Score: <b>{sc} / {tot}</b>\n<i>{html.escape(qitem.get('exp', ''))}</i>",
-                    InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Play Again", callback_data="car:quiz"), InlineKeyboardButton("◀️ Back", callback_data="hub:career")]]),
+                    f"🏆 <b>QUIZ COMPLETE!</b>\nScore: <b>{sc} / {tot}</b>\n\n<b>Review (Wrong Answers):</b>\n{html.escape(wrong_txt[:1800])}",
+                    InlineKeyboardMarkup([
+                        [InlineKeyboardButton("📄 Download Quiz PDF", callback_data="ai:pdf"), InlineKeyboardButton("🔄 New Quiz", callback_data="car:quiz")],
+                        [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
+                    ]),
                 )
             return
 
-        # --- Creator & Channel Hub ---
-        if data == "hub:creator":
+        if data in ("car:scheme", "car:ats"):
+            PENDING_INPUT[uid] = {"action": data}
+            txt = "🏛️ Apni details likho (e.g. <code>Age 24, UP, Business ya Student, OBC</code>):" if data == "car:scheme" else "📄 Apna <b>Resume PDF</b> upload karo (ya text paste karo):"
+            await safe_edit(query, txt, InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:car")]]))
+            return
+
+        # --- Creator & Ad-Escrow ---
+        if data == "hub:cr":
             await safe_edit(
                 query,
-                "📡 <b>CREATOR & TELEGRAM SEO HUB</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "Apne Telegram Channel ko <b>Google & Telegram Search</b> par rank karwayein:",
+                "📡 <b>CREATOR SEO & SAFE AD-ESCROW</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "• <b>SEO Directory:</b> Apne Channel ka Google + Telegram page banayein.\n"
+                "• <b>Live Ad-Escrow:</b> Bina scam ke Safe Promotion Deal Room banayein!",
                 InlineKeyboardMarkup([
-                    [InlineKeyboardButton("➕ List Channel (Google SEO)", callback_data="cr:add"), InlineKeyboardButton("🔍 Search Channels", callback_data="cr:find")],
-                    [InlineKeyboardButton("📡 Bio & Search SEO Fixer", callback_data="cr:seo"), InlineKeyboardButton("🤝 Safe Ad-Escrow", callback_data="cr:esc")],
-                    [InlineKeyboardButton("◀️ Main Menu", callback_data="hub:main")],
+                    [InlineKeyboardButton("➕ List Channel (SEO)", callback_data="cr:add"), InlineKeyboardButton("🔍 Find Channels", callback_data="cr:find")],
+                    [InlineKeyboardButton("📡 Bio SEO Fixer", callback_data="cr:seo"), InlineKeyboardButton("🤝 Ad-Escrow Center", callback_data="esc:menu")],
+                    [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
                 ]),
             )
             return
 
-        if data in ("cr:add", "cr:find", "cr:seo", "cr:esc"):
-            PENDING_INPUT[uid] = {"action": data}
-            prompts = {
-                "cr:add": "➕ Public Channel ka <code>@username | Category</code> bhejo (e.g. <code>@MyTech | Tech</code>):",
-                "cr:find": "🔍 Kis topic ke channels dhoondhne hain? (jaise <code>UPSC, Trading, Jobs</code>):",
-                "cr:seo": "📡 Apne Channel ka Topic aur current Bio bhejo — main top searchable SEO Bio likh ke dunga:",
-                "cr:esc": "🤝 Details bhejo: <code>Seller @username | Channel @target | Amount ₹</code>",
-            }
-            await safe_edit(query, prompts[data], cancel_kb("hub:creator"))
-            return
-
-        # --- Cyber-Cafe File Tools ---
-        if data == "hub:file":
+        if data == "esc:menu":
             await safe_edit(
                 query,
-                "📄 <b>CYBER-CAFE & EXAM FORM MAGIC</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "SSC/UPSC/College forms ke liye exact KB compression aur Passport Sheet:",
+                "🤝 <b>SAFE AD-ESCROW SYSTEM</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "1️⃣ Buyer nayi Deal shuru karega (Seller ID + Channel + ₹ Amount).\n"
+                "2️⃣ Seller ko turant Deal Notification jayega (`Accept / Decline`).\n"
+                "3️⃣ Payment Admin ke paas lock hogi ➔ Ad post hone par Seller ko milegi!",
                 InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🗜️ 20 KB Photo", callback_data="fl:kb:20"), InlineKeyboardButton("🗜️ 50 KB Photo", callback_data="fl:kb:50")],
-                    [InlineKeyboardButton("🗜️ 100 KB Photo", callback_data="fl:kb:100"), InlineKeyboardButton("🗜️ 200 KB Photo", callback_data="fl:kb:200")],
-                    [InlineKeyboardButton("🪪 12 Passport A4 PDF", callback_data="fl:pass"), InlineKeyboardButton("📃 CamScanner PDF", callback_data="fl:scan")],
-                    [InlineKeyboardButton("◀️ Main Menu", callback_data="hub:main")],
+                    [InlineKeyboardButton("➕ Start New Ad Deal", callback_data="esc:new"), InlineKeyboardButton("📋 My Deals", callback_data="esc:list")],
+                    [InlineKeyboardButton("◀️ Back", callback_data="hub:cr")],
+                ]),
+            )
+            return
+
+        if data == "esc:new":
+            PENDING_INPUT[uid] = {"action": "esc:seller"}
+            await safe_edit(
+                query,
+                "🤝 <b>NEW AD DEAL (Step 1/3)</b>\n\n"
+                "Seller ki <b>Numeric User ID</b> bhejein (Seller bot me <code>/start</code> dabakar Profile se apni ID de sakta hai):",
+                InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="esc:menu")]]),
+            )
+            return
+
+        if data == "esc:list":
+            if not await eng.ensure_db():
+                await ans("Database connect ho raha hai, 2s baad try karein.", alert=True)
+                return
+            kb = []
+            async for d in eng.ESCROW_COLL.find({"$or": [{"buyer_id": uid}, {"seller_id": uid}]}).sort("ts", -1).limit(8):
+                kb.append([InlineKeyboardButton(f"#{d['deal_id']} | ₹{d['amount']} | {d['status']}", callback_data=f"esc:v:{d['deal_id']}")])
+            kb.append([InlineKeyboardButton("◀️ Back", callback_data="esc:menu")])
+            await safe_edit(query, "📋 <b>AAPKI AD-ESCROW DEALS:</b>", InlineKeyboardMarkup(kb))
+            return
+
+        if data.startswith("esc:v:"):
+            did = data.split(":")[2]
+            d = await eng.ESCROW_COLL.find_one({"deal_id": did}) if eng.ESCROW_COLL is not None else None
+            if not d:
+                await ans("Deal nahi mili!", alert=True)
+                return
+            txt = (
+                f"🤝 <b>DEAL #{did}</b>\n"
+                f"• Status: <b>{d['status']}</b>\n"
+                f"• Buyer: <code>{d['buyer_id']}</code> | Seller: <code>{d['seller_id']}</code>\n"
+                f"• Channel: <code>{html.escape(d['channel'])}</code> | Amount: <b>₹{d['amount']}</b>"
+            )
+            kb = []
+            if d["status"] == "PENDING_SELLER" and uid == d["seller_id"]:
+                kb.append([InlineKeyboardButton("✅ Accept Deal", callback_data=f"esc:acc:{did}"), InlineKeyboardButton("❌ Decline", callback_data=f"esc:dec:{did}")])
+            elif d["status"] == "ACCEPTED" and uid == d["buyer_id"]:
+                kb.append([InlineKeyboardButton("💳 Upload Payment Proof", callback_data=f"esc:pay:{did}")])
+            elif d["status"] == "LOCKED" and uid == d["seller_id"]:
+                kb.append([InlineKeyboardButton("📢 Ad Posted (Notify Buyer)", callback_data=f"esc:post:{did}")])
+            elif d["status"] in ("LOCKED", "AD_POSTED") and uid == d["buyer_id"]:
+                kb.append([InlineKeyboardButton("✅ Release Funds to Seller", callback_data=f"esc:rel:{did}"), InlineKeyboardButton("⚠️ Dispute", callback_data=f"esc:disp:{did}")])
+            kb.append([InlineKeyboardButton("◀️ Back", callback_data="esc:list")])
+            await safe_edit(query, txt, InlineKeyboardMarkup(kb))
+            return
+
+        if data.startswith("esc:acc:") or data.startswith("esc:dec:"):
+            _, act, did = data.split(":")
+            d = await eng.ESCROW_COLL.find_one({"deal_id": did}) if eng.ESCROW_COLL is not None else None
+            if not d:
+                return
+            new_st = "ACCEPTED" if act == "acc" else "CANCELLED"
+            await eng.ESCROW_COLL.update_one({"deal_id": did}, {"$set": {"status": new_st}})
+            await safe_edit(query, f"✅ Deal #{did} status: <b>{new_st}</b>")
+            try:
+                msg_b = (
+                    f"🎉 Seller ne Deal <b>#{did}</b> Accept kar li hai!\nAb '🤝 Ad-Escrow ➔ 📋 My Deals' me jaakar Payment Lock karein."
+                    if act == "acc" else f"❌ Seller ne Deal <b>#{did}</b> Decline kar di."
+                )
+                await context.bot.send_message(d["buyer_id"], msg_b, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            return
+
+        if data.startswith("esc:pay:"):
+            did = data.split(":")[2]
+            PENDING_INPUT[uid] = {"action": "esc:proof", "deal_id": did}
+            await safe_edit(query, f"💳 Deal <b>#{did}</b> ke liye UPI <code>{html.escape(UPI_ID)}</code> par pay karke Screenshot bhejein:", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="esc:list")]]))
+            return
+
+        if data.startswith("esc:lock:") and uid == OWNER_ID:
+            did = data.split(":")[2]
+            d = await eng.ESCROW_COLL.find_one({"deal_id": did})
+            if d:
+                await eng.ESCROW_COLL.update_one({"deal_id": did}, {"$set": {"status": "LOCKED"}})
+                await safe_edit(query, f"🔒 Deal #{did} Payment LOCKED!")
+                for target in (d["buyer_id"], d["seller_id"]):
+                    try:
+                        await context.bot.send_message(target, f"🔒 <b>Deal #{did} Payment Locked!</b> Seller ab channel me Ad post karein.", parse_mode=ParseMode.HTML)
+                    except Exception:
+                        pass
+            return
+
+        if data.startswith("esc:post:"):
+            did = data.split(":")[2]
+            d = await eng.ESCROW_COLL.find_one({"deal_id": did})
+            if d:
+                await eng.ESCROW_COLL.update_one({"deal_id": did}, {"$set": {"status": "AD_POSTED"}})
+                await safe_edit(query, "📢 Buyer ko notify kar diya gaya hai!")
+                try:
+                    await context.bot.send_message(d["buyer_id"], f"📢 Seller ne Deal <b>#{did}</b> ka Ad post kar diya! Check karke 'My Deals' me Release ya Dispute karein.", parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+            return
+
+        if data.startswith("esc:rel:") or data.startswith("esc:disp:"):
+            _, act, did = data.split(":")
+            d = await eng.ESCROW_COLL.find_one({"deal_id": did})
+            if d:
+                new_st = "RELEASED" if act == "rel" else "DISPUTED"
+                await eng.ESCROW_COLL.update_one({"deal_id": did}, {"$set": {"status": new_st}})
+                await safe_edit(query, f"✅ Deal #{did} marked as <b>{new_st}</b>! Owner ko update bhej diya gaya hai.")
+                if OWNER_ID:
+                    await context.bot.send_message(OWNER_ID, f"💰 <b>ESCROW {new_st}: #{did}</b>\nAmount: ₹{d['amount']}\nBuyer: <code>{d['buyer_id']}</code> | Seller: <code>{d['seller_id']}</code>", parse_mode=ParseMode.HTML)
+            return
+
+        if data in ("cr:add", "cr:find", "cr:seo"):
+            PENDING_INPUT[uid] = {"action": data}
+            prompts = {
+                "cr:add": "➕ Public Channel ka <code>@username | Category</code> bhejein (e.g. <code>@MyTech | Tech</code>):",
+                "cr:find": "🔍 Kis topic ke channels dhoondhne hain?",
+                "cr:seo": "📡 Apne Channel ka Topic & Bio bhejein — SEO Title, Bio & Keywords banaunga:",
+            }
+            await safe_edit(query, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:cr")]]))
+            return
+
+        # --- Smart Utility Tools (8 Tools!) ---
+        if data == "hub:fl":
+            await safe_edit(
+                query,
+                "🧰 <b>SMART UTILITY & CYBER-CAFE STUDIO</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "Students, Cyber Cafes aur Creators ke liye 8 Pro Tools:",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🗜️ 20KB Photo", callback_data="fl:kb:20"), InlineKeyboardButton("🗜️ 50KB Photo", callback_data="fl:kb:50"), InlineKeyboardButton("🗜️ Custom KB", callback_data="fl:kbcust")],
+                    [InlineKeyboardButton("🪪 Passport A4 PDF", callback_data="fl:pass"), InlineKeyboardButton("📃 CamScanner PDF", callback_data="fl:scan")],
+                    [InlineKeyboardButton("📚 Merge Photos/PDF", callback_data="fl:merge"), InlineKeyboardButton("📲 QR Code Maker", callback_data="fl:qr")],
+                    [InlineKeyboardButton("🎙️ Text-to-Voice MP3", callback_data="fl:tts"), InlineKeyboardButton("📝 Text-to-PDF", callback_data="fl:tpdf")],
+                    [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
                 ]),
             )
             return
 
         if data.startswith("fl:kb:"):
             kb_val = int(data.split(":")[2])
-            PENDING_INPUT[uid] = {"action": "file_kb", "target_kb": kb_val}
-            await safe_edit(query, f"🗜️ Apni <b>Photo</b> bhejo — main exact <b>{kb_val} KB</b> ke andar compress kar dunga:", cancel_kb("hub:file"))
+            PENDING_INPUT[uid] = {"action": "fl:kb_img", "target_kb": kb_val}
+            await safe_edit(query, f"🗜️ Apni <b>Photo</b> bhejein — exact <b>{kb_val} KB</b> ke andar compress kar dunga:", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]))
             return
 
-        if data == "fl:pass":
-            PENDING_INPUT[uid] = {"action": "file_pass"}
-            await safe_edit(query, "🪪 Apni 1 sidhi <b>Selfie / Photo</b> bhejo — main 12 Passport Photos wali A4 Printable PDF bana dunga:", cancel_kb("hub:file"))
+        if data == "fl:kbcust":
+            PENDING_INPUT[uid] = {"action": "fl:kb_ask"}
+            await safe_edit(query, "🔢 Kitne KB ki photo chahiye? Number likhein (jaise <code>35</code> ya <code>120</code>):", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]))
             return
 
-        if data == "fl:scan":
-            PENDING_INPUT[uid] = {"action": "file_scan"}
-            await safe_edit(query, "📃 Document ki <b>Photo</b> bhejo — main usse clean white CamScanner PDF bana dunga:", cancel_kb("hub:file"))
-            return
-
-        # --- Refer & Pro ---
-        if data == "hub:ref":
-            u, _ = await get_or_create_user(uid)
-            ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{uid}"
-            kb_rows = []
-            if SHORTENER_API and CLAIMS_COLL is not None:
-                kb_rows.append([InlineKeyboardButton("⚡ Claim +5 Free Credits (1 Ad)", callback_data="pro:free")])
-            kb_rows.append([InlineKeyboardButton("◀️ Main Menu", callback_data="hub:main")])
+        if data == "fl:merge":
+            MERGE_BUF[uid] = []
+            PENDING_INPUT[uid] = {"action": "fl:merge_collect"}
             await safe_edit(
                 query,
-                f"🎁 <b>REFER & EARN CREDITS</b>\n\n"
-                f"• Total Referrals: <b>{u.get('referrals', 0)}</b>\n"
-                f"• Per Friend Bonus: <b>+10 Credits</b>\n\n"
-                f"🔗 <b>Aapka Invite Link:</b>\n<code>{ref_link}</code>",
+                "📚 <b>PDF / PHOTO MERGER</b>\n\nAb ek-ek karke jitni chahein <b>Photos ya PDFs</b> bhejein.\nSab bhejne ke baad niche <b>Merge PDF</b> dabao!",
+                InlineKeyboardMarkup([[InlineKeyboardButton("📑 Create Merged PDF", callback_data="fl:merge_go")], [InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]),
+            )
+            return
+
+        if data == "fl:merge_go":
+            items = MERGE_BUF.pop(uid, [])
+            PENDING_INPUT.pop(uid, None)
+            if len(items) < 1:
+                await ans("❌ Kam se kam 1 photo/PDF pehle bhejein!", alert=True)
+                return
+            await ans("📑 Merging...")
+            pdf_bytes = await asyncio.to_thread(eng._merge_items_to_pdf, items)
+            bio = BytesIO(pdf_bytes)
+            bio.name = "Merged_Document.pdf"
+            await context.bot.send_document(uid, bio, caption=f"✅ Merged <b>{len(items)}</b> files!", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "fl:merge"))
+            return
+
+        if data in ("fl:pass", "fl:scan", "fl:qr", "fl:tts", "fl:tpdf"):
+            PENDING_INPUT[uid] = {"action": data}
+            prompts = {
+                "fl:pass": "🪪 Apni 1 sidhi <b>Selfie / Photo</b> bhejein — 12 Passport Photos wali A4 PDF banaunga:",
+                "fl:scan": "📃 Document ki <b>Photo</b> bhejein — clean white CamScanner PDF banaunga:",
+                "fl:qr": "📲 Koi bhi <b>Link, Text, ya UPI ID</b> bhejein — HD QR Code PNG banaunga:",
+                "fl:tts": "🎙️ Koi bhi <b>Hindi ya English Text</b> bhejein — Studio AI Voice MP3 banaunga:",
+                "fl:tpdf": "📝 Apna Text bhejein — clean formatted PDF banaunga:",
+            }
+            await safe_edit(query, prompts[data], InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]))
+            return
+
+        # --- Pro & Refer ---
+        if data == "hub:ref":
+            ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{uid}"
+            kb_rows = []
+            if eng.SHORTENER_API and eng.CLAIMS_COLL is not None:
+                kb_rows.append([InlineKeyboardButton("⚡ Claim +5 Free Credits (1 Ad)", callback_data="pro:free")])
+            kb_rows.append([InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")])
+            await safe_edit(
+                query,
+                f"🎁 <b>REFER & EARN CREDITS</b>\n• Referrals: <b>{u.get('referrals', 0)}</b> | Bonus: <b>+10 Credits/friend</b>\n\n🔗 <b>Invite Link:</b>\n<code>{ref_link}</code>",
                 InlineKeyboardMarkup(kb_rows),
             )
             return
 
         if data == "pro:free":
             await ans("⏳ Generating link...")
-            slink = await create_shortener_reward_link(uid)
+            slink = await eng.create_shortener_reward_link(uid)
             if slink:
-                await safe_edit(
-                    query,
-                    "🎁 <b>+5 FREE CREDITS CLAIM KAREIN!</b>\nNiche link open karke verify karein:",
-                    InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Open Reward Link", url=slink)], [InlineKeyboardButton("◀️ Back", callback_data="hub:ref")]]),
-                )
-            else:
-                await ans("Shortener configured nahi hai.", alert=True)
+                await safe_edit(query, "🎁 Link open karke +5 Credits pao:", InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Claim +5 Credits", url=slink)], [InlineKeyboardButton("◀️ Back", callback_data="hub:ref")]]))
             return
 
         if data == "hub:pro":
-            u, _ = await get_or_create_user(uid)
             text, mk = build_pro_menu(u)
             await safe_edit(query, text, mk)
             return
 
         if data == "pro:coup":
             PENDING_INPUT[uid] = {"action": "apply_coupon"}
-            await safe_edit(query, "🎟️ Apna <b>Coupon Code</b> bhejo (e.g. <code>SAVE50</code>):", cancel_kb("hub:pro"))
+            await safe_edit(query, "🎟️ Coupon Code bhejein (e.g. <code>SAVE50</code>):", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:pro")]]))
             return
 
         if data.startswith("pro:buy:"):
@@ -1048,93 +1029,81 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pinfo = PLANS.get(pid)
             if not pinfo:
                 return
-            u, _ = await get_or_create_user(uid)
             disc = u.get("discount", 0)
             final_p = max(1, int(pinfo["price"] * (100 - disc) / 100))
             PENDING_INPUT[uid] = {"action": "pay_proof", "plan": pid, "amount": final_p}
-            await safe_edit(
-                query,
-                f"💳 <b>PAYMENT: {pinfo['label']} (₹{final_p})</b>\n"
-                f"UPI ID: <code>{html.escape(UPI_ID)}</code>\n\n"
-                f"<b>₹{final_p}</b> pay karke <b>Screenshot</b> ya <b>UTR Number</b> yahin bhej dein!",
-                cancel_kb("hub:pro"),
-            )
+            await safe_edit(query, f"💳 <b>{pinfo['label']} (₹{final_p})</b>\nUPI: <code>{html.escape(UPI_ID)}</code>\n\nPay karke <b>Screenshot / UTR</b> bhejein:", InlineKeyboardMarkup([[InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:pro")]]))
             return
 
-        # --- OWNER CONTROL CENTER ---
-        if data == "hub:admin" and uid == OWNER_ID:
-            tot_u = await USERS_COLL.count_documents({}) if USERS_COLL is not None else 1
-            tot_c = await CACHE_COLL.count_documents({}) if CACHE_COLL is not None else 0
-            tot_s = await SEO_COLL.count_documents({}) if SEO_COLL is not None else 0
-            cook_ok = "🟢 Loaded" if os.path.exists(COOKIES_PATH) else "🟡 Not Set"
-            ai_key_ok = "🟢 Gemini" if GEMINI_API_KEY else ("🟢 Groq" if GROQ_API_KEY else "🔴 No Key")
-
+        # --- OWNER PANEL ---
+        if data == "hub:adm" and uid == OWNER_ID:
+            tot_u = await eng.USERS_COLL.count_documents({}) if eng.USERS_COLL is not None else len(eng.USER_RAM_CACHE)
+            tot_c = await eng.CACHE_COLL.count_documents({}) if eng.CACHE_COLL is not None else 0
+            db_stat = "🟢 Connected" if eng.DB is not None else f"🔴 Disconnected ({eng.DB_LAST_ERROR[:30]})"
             await safe_edit(
                 query,
                 f"👑 <b>OWNER CONTROL CENTER</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• MongoDB: <b>{db_stat}</b>\n"
                 f"• Total Users: <b>{tot_u}</b> | Cached Videos: <b>{tot_c}</b>\n"
-                f"• SEO Pages: <b>{tot_s}</b> | YT Cookies: <b>{cook_ok}</b>\n"
-                f"• AI Key Status: <b>{ai_key_ok}</b>\n"
-                f"• Session: DL={STATS['downloads']} (Cache: {STATS['cache_hits']}) | AI={STATS['ai_queries']}",
+                f"• YT Cookies: <b>{'🟢 Loaded' if os.path.exists(eng.COOKIES_PATH) else '🟡 Not Set'}</b>\n"
+                f"• Stats: DL={eng.STATS['downloads']} (Cache: {eng.STATS['cache_hits']}) | AI={eng.STATS['ai_queries']}",
                 InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🩺 Test AI & Downloader", callback_data="adm:test"), InlineKeyboardButton("🍪 Upload YT Cookies", callback_data="adm:cookies")],
+                    [InlineKeyboardButton("🩺 Live Test (AI + DB + DL)", callback_data="adm:test"), InlineKeyboardButton("🍪 Upload YT Cookies", callback_data="adm:cookies")],
                     [InlineKeyboardButton("📢 Broadcast All", callback_data="adm:bc"), InlineKeyboardButton("🎟️ Create Coupon", callback_data="adm:coup")],
-                    [InlineKeyboardButton("👑 Grant/Add Credits", callback_data="adm:grant"), InlineKeyboardButton("◀️ User Menu", callback_data="hub:main")],
+                    [InlineKeyboardButton("👑 Grant Pro / Credits", callback_data="adm:grant"), InlineKeyboardButton("🏠 User Menu", callback_data="hub:main")],
                 ]),
             )
             return
 
         if data == "adm:test" and uid == OWNER_ID:
-            await ans("🩺 Running live diagnostics...")
-            await safe_edit(query, "🩺 <b>Live Test chal raha hai (AI + yt-dlp)...</b>")
-            ai_res, ai_ok, ai_prov = await ask_ai("Reply with just 3 words: AI Working Fine")
-            yt_proc = await asyncio.create_subprocess_exec("yt-dlp", "--version", stdout=asyncio.subprocess.PIPE)
-            yt_out, _ = await yt_proc.communicate()
-            yt_ver = yt_out.decode().strip() if yt_out else "Missing"
+            await ans("🩺 Testing...")
+            await safe_edit(query, "🩺 <b>Testing MongoDB, AI & yt-dlp...</b>")
+            db_ok = await eng.ensure_db()
+            if db_ok and eng.CLIENT is not None:
+                try:
+                    await eng.CLIENT.admin.command("ping")
+                except Exception as pe:
+                    db_ok = False
+                    eng.DB_LAST_ERROR = str(pe)
+            ai_res, ai_ok, ai_prov = await eng.ask_ai("Reply in 3 words: System Working Great")
+            yt_p = await asyncio.create_subprocess_exec("yt-dlp", "--version", stdout=asyncio.subprocess.PIPE)
+            yt_o, _ = await yt_p.communicate()
+            yt_v = yt_o.decode().strip() if yt_o else "Missing"
             await safe_edit(
                 query,
-                f"🩺 <b>LIVE DIAGNOSTIC REPORT</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"• <b>AI Status:</b> {'🟢 WORKING (' + ai_prov + ')' if ai_ok else '🔴 FAILED'}\n"
-                f"  <code>{html.escape(ai_res[:200])}</code>\n\n"
-                f"• <b>yt-dlp Version:</b> <code>{html.escape(yt_ver)}</code>\n"
-                f"• <b>YT Cookies:</b> {'🟢 Present' if os.path.exists(COOKIES_PATH) else '🟡 Missing (Insta/SC work fine; YT may need cookies)'}\n"
-                f"• <b>MongoDB:</b> {'🟢 Connected' if DB is not None else '🔴 Not Connected'}",
-                InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back to Owner", callback_data="hub:admin")]]),
+                f"🩺 <b>OWNER SYSTEM DIAGNOSTIC</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>MongoDB:</b> {'🟢 Connected & Ping OK' if db_ok else '🔴 FAILED: ' + html.escape(eng.DB_LAST_ERROR[:100])}\n"
+                f"• <b>AI Engine:</b> {'🟢 WORKING (' + ai_prov + ')' if ai_ok else '🔴 FAILED: ' + html.escape(ai_res[:120])}\n"
+                f"• <b>yt-dlp:</b> <code>{html.escape(yt_v)}</code> | Cookies: {'🟢 Yes' if os.path.exists(eng.COOKIES_PATH) else '🟡 No'}",
+                InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Owner Panel", callback_data="hub:adm")]]),
             )
             return
 
         if data == "adm:cookies" and uid == OWNER_ID:
             PENDING_INPUT[uid] = {"action": "adm:cookies"}
-            await safe_edit(
-                query,
-                "🍪 <b>UPLOAD YOUTUBE COOKIES</b>\n\n"
-                "Apni <code>cookies.txt</code> file yahan upload karein (Netscape format).\n"
-                "Ye MongoDB me permanently save ho jayegi aur YouTube 100% chalne lagega!",
-                cancel_kb("hub:admin"),
-            )
+            await safe_edit(query, "🍪 Apni <code>cookies.txt</code> file bhejein (MongoDB me permanently save hogi):", InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel", callback_data="hub:adm")]]))
             return
 
         if data in ("adm:bc", "adm:coup", "adm:grant") and uid == OWNER_ID:
             PENDING_INPUT[uid] = {"action": data}
             msgs = {
-                "adm:bc": "📢 Sabhi users ko bhejne ke liye text/photo bhejein:",
+                "adm:bc": "📢 Broadcast message bhejein (text/photo/video):",
                 "adm:coup": "🎟️ Format: <code>CODE | DISCOUNT_PERCENT</code> (e.g. <code>SAVE50 | 50</code>):",
-                "adm:grant": "👑 Format: <code>USER_ID</code> (30d Pro) ya <code>USER_ID | CREDITS</code> (e.g. <code>123456 | 50</code>):",
+                "adm:grant": "👑 Format: <code>USER_ID</code> (30d Pro) ya <code>USER_ID | CREDITS</code>:",
             }
-            await safe_edit(query, msgs[data], cancel_kb("hub:admin"))
+            await safe_edit(query, msgs[data], InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Cancel", callback_data="hub:adm")]]))
             return
 
         if data.startswith("payok:") and uid == OWNER_ID:
             _, t_uid_s, pid = data.split(":")
             t_uid = int(t_uid_s)
             days = PLANS.get(pid, {}).get("days", 30)
-            if USERS_COLL is not None:
-                await USERS_COLL.update_one({"user_id": t_uid}, {"$set": {"pro_until": time.time() + days * 86400, "discount": 0}})
-            await safe_edit(query, f"✅ User <code>{t_uid}</code> ka <b>{PLANS.get(pid, {}).get('label', 'Pro')}</b> activate ho gaya!")
+            await eng.update_user_field(t_uid, {"pro_until": time.time() + days * 86400, "discount": 0})
+            await safe_edit(query, f"✅ User <code>{t_uid}</code> Pro activated!")
             try:
-                await context.bot.send_message(t_uid, f"🎉 <b>Mubarak ho! Aapka {PLANS.get(pid, {}).get('label', 'Pro')} Activate Ho Gaya Hai!</b> /start", parse_mode=ParseMode.HTML)
+                await context.bot.send_message(t_uid, f"🎉 <b>Aapka {PLANS.get(pid, {}).get('label', 'Pro')} Activate Ho Gaya Hai!</b> /start", parse_mode=ParseMode.HTML)
             except Exception:
                 pass
             return
@@ -1143,7 +1112,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             t_uid = int(data.split(":")[1])
             await safe_edit(query, f"❌ Payment rejected for <code>{t_uid}</code>.")
             try:
-                await context.bot.send_message(t_uid, "❌ Payment verify nahi ho paya. Sahi UTR/Screenshot bhejein.")
+                await context.bot.send_message(t_uid, "❌ Payment verify nahi ho paya. Sahi proof bhejein.")
             except Exception:
                 pass
             return
@@ -1161,75 +1130,219 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = user.id
     txt = (msg.text or msg.caption or "").strip()
 
-    if not await check_force_sub(context.bot, uid):
+    if not await check_force_sub_fast(context.bot, uid):
         await cmd_start(update, context)
         return
 
+    u, _ = await eng.get_or_create_user(uid, user.first_name or "", user.username or "")
+    lang = u.get("lang") or "hinglish"
     state = PENDING_INPUT.get(uid)
 
-    # --- 1. Payment Proof ---
-    if state and state["action"] == "pay_proof":
-        pid, amt = state["plan"], state["amount"]
+    # --- 1. Support Message to Owner ---
+    if state and state["action"] == "sup:send":
         PENDING_INPUT.pop(uid, None)
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ Approve Pro", callback_data=f"payok:{uid}:{pid}"),
-            InlineKeyboardButton("❌ Reject", callback_data=f"payno:{uid}"),
-        ]])
         if OWNER_ID:
             await msg.forward(OWNER_ID)
             await context.bot.send_message(
                 OWNER_ID,
-                f"💳 <b>New Pro Request</b>\nUser: {html.escape(user.first_name or '')} (<code>{uid}</code>)\nPlan: <b>{pid}</b> (₹{amt})",
-                parse_mode=ParseMode.HTML, reply_markup=kb,
+                f"🆘 <b>USER SUPPORT TICKET</b>\nFrom: {html.escape(user.first_name or '')} (<code>{uid}</code> | @{user.username or 'none'})",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💬 Reply to User", callback_data=f"sup:rep:{uid}")]]),
             )
-        await msg.reply_text("✅ Proof Admin ko bhej diya gaya hai! 5 minute me activate ho jayega.")
+        await msg.reply_text("✅ Aapka message Admin ko bhej diya gaya hai! Jald reply yahin milega.", reply_markup=user_footer_kb(lang))
         return
 
-    # --- 2. Coupon Code ---
-    if state and state["action"] == "apply_coupon" and txt:
-        code = txt.upper().strip()
-        if COUPONS_COLL is None:
-            await msg.reply_text("❌ Coupons DB inactive.")
+    if state and state["action"] == "adm:reply_user" and uid == OWNER_ID:
+        t_uid = state["target_uid"]
+        PENDING_INPUT.pop(uid, None)
+        try:
+            await context.bot.send_message(t_uid, f"💬 <b>Support Reply from Admin:</b>\n\n{html.escape(txt)}", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang))
+            await msg.reply_text(f"✅ Reply sent to <code>{t_uid}</code>!", parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await msg.reply_text(f"❌ Failed: {e}")
+        return
+
+    # --- 2. Continuous ChatGPT-Style AI Chat ---
+    if state and state["action"] == "ai:chat":
+        ok, _ = await eng.consume_credit(uid, OWNER_ID, 1)
+        if not ok:
+            await msg.reply_text(i18n.tr(lang, "no_credits"), reply_markup=user_footer_kb(lang, "hub:pro"))
             return
-        c = await COUPONS_COLL.find_one({"code": code})
+
+        wm = await msg.reply_text("🤖 <b>Soch raha hoon...</b>", parse_mode=ParseMode.HTML)
+        loader = SmoothLoader(wm)
+        await context.bot.send_chat_action(uid, ChatAction.TYPING)
+
+        img_bytes = None
+        prompt_txt = txt
+        if msg.photo:
+            loader.set_stage("Photo padh raha hoon...", 35)
+            tg_f = await msg.photo[-1].get_file()
+            img_bytes = bytes(await tg_f.download_as_bytearray())
+            prompt_txt = txt or "Analyze/solve this image clearly."
+        elif msg.document and msg.document.file_name.lower().endswith(".pdf"):
+            loader.set_stage("PDF padh raha hoon...", 35)
+            tg_f = await msg.document.get_file()
+            pdf_b = bytes(await tg_f.download_as_bytearray())
+            pdf_txt = await asyncio.to_thread(eng._extract_pdf_text, pdf_b)
+            prompt_txt = f"{txt or 'Summarize and explain key points of this PDF:'}\n\n{pdf_txt}"
+
+        if not prompt_txt:
+            loader.stop()
+            await wm.edit_text("❌ Sawal, Photo ya PDF bhejein!")
+            return
+
+        hist = AI_HISTORY.setdefault(uid, [])
+        loader.set_stage("Jawab likh raha hoon...", 65)
+        ans_raw, ok_ai, _ = await eng.ask_ai(prompt_txt, image_bytes=img_bytes, history=hist, system_hint=i18n.ai_lang_instruction(lang))
+        loader.stop()
+
+        if not ok_ai:
+            await notify_owner_error(context.bot, uid, "AI Chat", ans_raw)
+            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "ai:chat"))
+            return
+
+        hist.append({"role": "user", "text": prompt_txt[:1000]})
+        hist.append({"role": "model", "text": ans_raw[:1500]})
+        if len(hist) > 10:
+            AI_HISTORY[uid] = hist[-10:]
+
+        LAST_AI_OUTPUT[uid] = (prompt_txt[:60], ans_raw)
+        clean_html = i18n.format_ai_html(ans_raw)
+
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📄 Download Full PDF", callback_data="ai:pdf"), InlineKeyboardButton("🚪 Exit AI Chat", callback_data="hub:main")],
+        ])
+        if len(clean_html) > 3800:
+            await safe_edit(wm, clean_html[:3800] + "\n\n<i>...Poora jawab niche PDF me download karein 👇</i>", kb)
+        else:
+            await safe_edit(wm, clean_html, kb)
+        return
+
+    # --- 3. Custom Quiz Step 1 ---
+    if state and state["action"] == "qz:topic" and txt:
+        PENDING_INPUT.pop(uid, None)
+        QUIZ_STATE[uid] = {"topic": txt[:80]}
+        await msg.reply_text(
+            f"🎯 <b>Topic: {html.escape(txt[:60])}</b>\n\nKitne Questions chahiye? (Step 2/3):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("5 Qs", callback_data="qz:cnt:5"), InlineKeyboardButton("10 Qs", callback_data="qz:cnt:10"),
+                 InlineKeyboardButton("15 Qs", callback_data="qz:cnt:15"), InlineKeyboardButton("20 Qs", callback_data="qz:cnt:20")],
+                [InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:car")],
+            ]),
+        )
+        return
+
+    # --- 4. Ad-Escrow Wizard ---
+    if state and state["action"] == "esc:seller":
+        if not txt.isdigit():
+            await msg.reply_text("❌ Seller ki numeric User ID bhejein (jaise <code>123456789</code>):", parse_mode=ParseMode.HTML)
+            return
+        PENDING_INPUT[uid] = {"action": "esc:channel", "seller_id": int(txt)}
+        await msg.reply_text("📡 <b>Step 2/3:</b> Kis Channel me Ad dalna hai? (e.g. <code>@TargetChannel</code>):", parse_mode=ParseMode.HTML)
+        return
+
+    if state and state["action"] == "esc:channel" and txt:
+        PENDING_INPUT[uid] = {"action": "esc:amount", "seller_id": state["seller_id"], "channel": txt}
+        await msg.reply_text("💰 <b>Step 3/3:</b> Deal Amount (₹ me) likhein (e.g. <code>500</code>):", parse_mode=ParseMode.HTML)
+        return
+
+    if state and state["action"] == "esc:amount":
+        if not txt.isdigit():
+            await msg.reply_text("❌ Amount number me likhein (e.g. <code>500</code>):", parse_mode=ParseMode.HTML)
+            return
+        if not await eng.ensure_db():
+            await msg.reply_text(i18n.tr(lang, "err_friendly"), reply_markup=user_footer_kb(lang))
+            return
+        did = f"DEAL{secrets.token_hex(2).upper()}"
+        deal_doc = {
+            "deal_id": did, "buyer_id": uid, "seller_id": state["seller_id"],
+            "channel": state["channel"], "amount": int(txt), "status": "PENDING_SELLER", "ts": time.time(),
+        }
+        await eng.ESCROW_COLL.insert_one(deal_doc)
+        PENDING_INPUT.pop(uid, None)
+        await msg.reply_text(f"✅ Deal <b>#{did}</b> ban gayi! Seller ko notification bhej diya gaya hai.", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "esc:menu"))
+        try:
+            await context.bot.send_message(
+                deal_doc["seller_id"],
+                f"🤝 <b>NAYI AD-ESCROW DEAL #{did}!</b>\n• Buyer: <code>{uid}</code>\n• Channel: <code>{html.escape(deal_doc['channel'])}</code>\n• Amount: <b>₹{deal_doc['amount']}</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Accept Deal", callback_data=f"esc:acc:{did}"), InlineKeyboardButton("❌ Decline", callback_data=f"esc:dec:{did}")]]),
+            )
+        except Exception:
+            await msg.reply_text("⚠️ Seller ne abhi bot start nahi kiya hai — unhe bot par `/start` dabane ko bolein!")
+        return
+
+    if state and state["action"] == "esc:proof":
+        did = state["deal_id"]
+        PENDING_INPUT.pop(uid, None)
+        if OWNER_ID:
+            await msg.forward(OWNER_ID)
+            await context.bot.send_message(
+                OWNER_ID,
+                f"🔒 <b>ESCROW PAYMENT PROOF (#{did})</b>\nBuyer: <code>{uid}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔒 Lock Funds in Escrow", callback_data=f"esc:lock:{did}")]]),
+            )
+        await msg.reply_text("✅ Payment proof Admin ko bhej diya! Verify hote hi Seller ko notification milega.", reply_markup=user_footer_kb(lang, "esc:list"))
+        return
+
+    # --- 5. Payment & Coupons & Owner Actions ---
+    if state and state["action"] == "pay_proof":
+        pid, amt = state["plan"], state["amount"]
+        PENDING_INPUT.pop(uid, None)
+        if OWNER_ID:
+            await msg.forward(OWNER_ID)
+            await context.bot.send_message(
+                OWNER_ID,
+                f"💳 <b>PRO REQUEST</b>\nUser: {html.escape(user.first_name or '')} (<code>{uid}</code>)\nPlan: <b>{pid}</b> (₹{amt})",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Approve Pro", callback_data=f"payok:{uid}:{pid}"), InlineKeyboardButton("❌ Reject", callback_data=f"payno:{uid}")]]),
+            )
+        await msg.reply_text("✅ Proof Admin ko bhej diya gaya hai!", reply_markup=user_footer_kb(lang))
+        return
+
+    if state and state["action"] == "apply_coupon" and txt:
+        if not await eng.ensure_db():
+            await msg.reply_text(i18n.tr(lang, "err_friendly"), reply_markup=user_footer_kb(lang))
+            return
+        c = await eng.COUPONS_COLL.find_one({"code": txt.upper().strip()})
         if not c:
-            await msg.reply_text("❌ Invalid Coupon Code! Sahi code dalein:")
+            await msg.reply_text("❌ Invalid Coupon Code!", reply_markup=user_footer_kb(lang, "pro:coup"))
             return
         PENDING_INPUT.pop(uid, None)
-        if USERS_COLL is not None:
-            await USERS_COLL.update_one({"user_id": uid}, {"$set": {"discount": c["discount"]}})
-        u, _ = await get_or_create_user(uid)
+        await eng.update_user_field(uid, {"discount": c["discount"]})
+        u["discount"] = c["discount"]
         text, mk = build_pro_menu(u)
-        await msg.reply_text(f"🎉 Coupon <code>{code}</code> applied ({c['discount']}% OFF)!", parse_mode=ParseMode.HTML)
-        await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk)
+        await msg.reply_text(f"🎉 Coupon applied ({c['discount']}% OFF)!\n\n{text}", parse_mode=ParseMode.HTML, reply_markup=mk)
         return
 
-    # --- 3. Owner Actions ---
     if state and uid == OWNER_ID:
         if state["action"] == "adm:cookies":
             if msg.document:
-                tg_file = await msg.document.get_file()
-                c_txt = (await tg_file.download_as_bytearray()).decode("utf-8", errors="ignore")
+                tg_f = await msg.document.get_file()
+                c_txt = (await tg_f.download_as_bytearray()).decode("utf-8", errors="ignore")
             elif "youtube.com" in txt or "Netscape" in txt:
                 c_txt = txt
             else:
                 await msg.reply_text("❌ Valid <code>cookies.txt</code> file bhejein!", parse_mode=ParseMode.HTML)
                 return
-            with open(COOKIES_PATH, "w", encoding="utf-8") as f:
+            with open(eng.COOKIES_PATH, "w", encoding="utf-8") as f:
                 f.write(c_txt)
-            if SETTINGS_COLL is not None:
-                await SETTINGS_COLL.replace_one({"_id": "yt_cookies"}, {"_id": "yt_cookies", "content": c_txt}, upsert=True)
+            if await eng.ensure_db():
+                await eng.SETTINGS_COLL.replace_one({"_id": "yt_cookies"}, {"_id": "yt_cookies", "content": c_txt}, upsert=True)
             PENDING_INPUT.pop(uid, None)
-            await msg.reply_text("✅ <b>YT Cookies Saved Permanently!</b> Ab YouTube videos try karein.", parse_mode=ParseMode.HTML)
+            await msg.reply_text("✅ YT Cookies permanently saved!", reply_markup=user_footer_kb(lang))
             return
 
         if state["action"] == "adm:bc":
             PENDING_INPUT.pop(uid, None)
-            if USERS_COLL is None:
+            if not await eng.ensure_db():
                 return
             st = await msg.reply_text("📢 Broadcasting...")
             ok_c, fail_c = 0, 0
-            async for udoc in USERS_COLL.find({}, {"user_id": 1}):
+            async for udoc in eng.USERS_COLL.find({}, {"user_id": 1}):
                 try:
                     await msg.copy(udoc["user_id"])
                     ok_c += 1
@@ -1243,204 +1356,152 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if state["action"] == "adm:coup" and "|" in txt:
             code, pct_s = txt.split("|", 1)
-            if COUPONS_COLL is not None and pct_s.strip().isdigit():
-                await COUPONS_COLL.update_one(
-                    {"code": code.strip().upper()},
-                    {"$set": {"code": code.strip().upper(), "discount": int(pct_s.strip())}},
-                    upsert=True,
-                )
+            if await eng.ensure_db() and pct_s.strip().isdigit():
+                await eng.COUPONS_COLL.update_one({"code": code.strip().upper()}, {"$set": {"code": code.strip().upper(), "discount": int(pct_s.strip())}}, upsert=True)
                 PENDING_INPUT.pop(uid, None)
-                await msg.reply_text(f"✅ Coupon <code>{code.strip().upper()}</code> ({pct_s.strip()}% OFF) saved!", parse_mode=ParseMode.HTML)
+                await msg.reply_text(f"✅ Coupon <code>{code.strip().upper()}</code> saved!", parse_mode=ParseMode.HTML)
             return
 
         if state["action"] == "adm:grant":
+            if not await eng.ensure_db():
+                return
             if "|" in txt:
                 u_s, c_s = txt.split("|", 1)
-                if u_s.strip().isdigit() and c_s.strip().isdigit() and USERS_COLL is not None:
-                    await USERS_COLL.update_one({"user_id": int(u_s.strip())}, {"$inc": {"credits": int(c_s.strip())}}, upsert=True)
+                if u_s.strip().isdigit() and c_s.strip().isdigit():
+                    await eng.update_user_field(int(u_s.strip()), {}, inc={"credits": int(c_s.strip())})
                     PENDING_INPUT.pop(uid, None)
                     await msg.reply_text(f"✅ Added +{c_s.strip()} credits to <code>{u_s.strip()}</code>!", parse_mode=ParseMode.HTML)
-            elif txt.isdigit() and USERS_COLL is not None:
-                await USERS_COLL.update_one({"user_id": int(txt)}, {"$set": {"pro_until": time.time() + 30 * 86400}}, upsert=True)
+            elif txt.isdigit():
+                await eng.update_user_field(int(txt), {"pro_until": time.time() + 30 * 86400})
                 PENDING_INPUT.pop(uid, None)
-                await msg.reply_text(f"✅ User <code>{txt}</code> ko 30d Pro mil gaya!", parse_mode=ParseMode.HTML)
+                await msg.reply_text(f"✅ 30d Pro granted to <code>{txt}</code>!", parse_mode=ParseMode.HTML)
             return
 
-    # --- 4. Download Center Sub-actions ---
-    if state and state["action"] == "dl:song" and txt:
+    # --- 6. Download Sub-Actions ---
+    if state and state["action"] == "dl:sng" and txt:
         PENDING_INPUT.pop(uid, None)
         wm = await msg.reply_text(f"🎵 <b>{html.escape(txt)}</b> search ho raha hai...", parse_mode=ParseMode.HTML)
-        tracks = await search_music_tracks(txt)
+        tracks = await eng.search_music_tracks(txt)
         if not tracks:
-            await wm.edit_text("❌ Koi gana nahi mila. Thoda alag naam likh kar try karein!")
+            await wm.edit_text("❌ Koi gana nahi mila.", reply_markup=user_footer_kb(lang, "dl:sng"))
             return
-        kb = []
-        for tr in tracks:
-            h = url_hash(tr["url"])
-            dur_s = f" ({int(tr['dur'])//60}:{int(tr['dur'])%60:02d})" if tr["dur"] else ""
-            kb.append([InlineKeyboardButton(f"🎵 {tr['title']}{dur_s}", callback_data=f"dl:mp3:{h}")])
-        await wm.edit_text("🎵 <b>Download karne ke liye gane par tap karein:</b>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
+        kb = [[InlineKeyboardButton(f"🎵 {t['title']}", callback_data=f"dl:do:{eng.url_hash(t['url'])}:mp3")] for t in tracks]
+        kb.append([InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")])
+        await wm.edit_text("🎵 <b>Download karne ke liye tap karein:</b>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
         return
 
-    if state and state["action"] == "dl:direct" and txt:
+    if state and state["action"] == "dl:dir" and txt:
         m = re.search(r"(https?://[^\s]+)", txt)
         if not m:
             await msg.reply_text("❌ Sahi URL bhejein (https://...):")
             return
         PENDING_INPUT.pop(uid, None)
-        ok, rem = await consume_credit(uid, 1)
+        ok, _ = await eng.consume_credit(uid, OWNER_ID, 1)
         if not ok:
-            await msg.reply_text("❌ Credits khatam!")
+            await msg.reply_text(i18n.tr(lang, "no_credits"), reply_markup=user_footer_kb(lang, "hub:pro"))
             return
-        wm = await msg.reply_text("🔗 Direct file fetch ho rahi hai...")
+        wm = await msg.reply_text("🔗 File fetch ho rahi hai...")
         try:
             async with ClientSession(timeout=ClientTimeout(total=45)) as sess:
                 async with sess.get(m.group(1)) as r:
-                    if r.status != 200:
-                        await wm.edit_text(f"❌ Link error (HTTP {r.status})")
-                        return
-                    clen = int(r.headers.get("Content-Length", "0") or 0)
-                    if clen > 46 * 1024 * 1024:
-                        await wm.edit_text("❌ File 46MB se badi hai! Direct browser se download karein.")
-                        return
                     data = await r.read()
-                    if len(data) > 46 * 1024 * 1024:
-                        await wm.edit_text("❌ File 46MB se badi hai!")
+                    if r.status != 200 or len(data) > 46 * 1024 * 1024:
+                        await wm.edit_text("❌ File unavailable ya 46MB se badi hai.", reply_markup=user_footer_kb(lang, "dl:dir"))
                         return
-                    fname = os.path.basename(urlparse(m.group(1)).path) or "downloaded_file"
                     bio = BytesIO(data)
-                    bio.name = fname[:50]
-                    await msg.reply_document(bio, caption=f"✅ Uploaded via @{BOT_USERNAME}")
+                    bio.name = os.path.basename(m.group(1).split("?")[0])[:45] or "file.bin"
+                    await msg.reply_document(bio, caption=f"✅ Downloaded via @{BOT_USERNAME}", reply_markup=user_footer_kb(lang, "dl:dir"))
                     await wm.delete()
         except Exception as e:
-            await wm.edit_text(f"❌ Failed: {e}")
+            await notify_owner_error(context.bot, uid, "Direct URL", str(e))
+            await wm.edit_text(i18n.tr(lang, "err_friendly"), reply_markup=user_footer_kb(lang, "dl:dir"))
         return
 
-    if state and state["action"] in ("dl:vid", "dl:thumb_ask") and txt:
-        media_url = is_supported_media_url(txt)
+    if state and state["action"] in ("dl:vid", "dl:th") and txt:
+        media_url = eng.is_supported_media_url(txt)
         if not media_url:
-            await msg.reply_text("❌ Supported video/post link bhejein (Insta/YT/FB/X/Pinterest):")
+            await msg.reply_text("❌ Supported link bhejein (Insta/YT/FB/X/Pinterest):")
             return
         act = state["action"]
         PENDING_INPUT.pop(uid, None)
-        if act == "dl:thumb_ask":
-            ok, _ = await consume_credit(uid, 1)
-            if not ok:
-                await msg.reply_text("❌ Credits khatam!")
-                return
+        if act == "dl:th":
             wm = await msg.reply_text("🖼️ Thumbnail nikal raha hoon...")
-            asyncio.create_task(process_video_download(context.bot, uid, wm.message_id, media_url, "thumb", uid))
+            asyncio.create_task(run_video_download(context.bot, uid, wm.message_id, media_url, "thumb", uid, lang))
+        else:
+            await send_quality_picker(msg, media_url, is_edit=False)
+        return
+
+    # --- 7. Writer, Scam, Schemes, ATS, Creator ---
+    if state and state["action"] in ("ai:writer", "car:scheme", "cr:seo") and txt:
+        ok, _ = await eng.consume_credit(uid, OWNER_ID, 1)
+        if not ok:
+            await msg.reply_text(i18n.tr(lang, "no_credits"), reply_markup=user_footer_kb(lang, "hub:pro"))
             return
-        h = url_hash(media_url)
-        await msg.reply_text(
-            "🎬 <b>Link Ready!</b> Format chuno:",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⚡ Fast MP4", callback_data=f"dl:fast:{h}"), InlineKeyboardButton("🎬 HD MP4", callback_data=f"dl:hd:{h}")],
-                [InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"dl:mp3:{h}"), InlineKeyboardButton("🖼️ Thumbnail", callback_data=f"dl:thumb:{h}")],
+        act = state["action"]
+        PENDING_INPUT.pop(uid, None)
+        wm = await msg.reply_text("✨ Taiyaar ho raha hai...")
+        loader = SmoothLoader(wm)
+        prompts = {
+            "ai:writer": f"Write 3 viral hooks, 1 clean caption & 10 hashtags for: {txt}. {i18n.ai_lang_instruction(lang)}",
+            "car:scheme": f"List eligible Indian Central/State Govt Schemes, Subsidies & Loans for: {txt}. {i18n.ai_lang_instruction(lang)}",
+            "cr:seo": f"Optimize this Telegram channel for Telegram & Google Search (3 Titles, 1 Bio under 250 chars, 10 Keywords): {txt}. {i18n.ai_lang_instruction(lang)}",
+        }
+        ans_raw, ok_ai, _ = await eng.ask_ai(prompts[act])
+        loader.stop()
+        if not ok_ai:
+            await notify_owner_error(context.bot, uid, act, ans_raw)
+            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, act))
+            return
+        LAST_AI_OUTPUT[uid] = (txt[:60], ans_raw)
+        clean_html = i18n.format_ai_html(ans_raw)
+        seo_url = await eng.publish_seo_page(txt[:80], ans_raw, "Guide") if act == "car:scheme" else None
+        extra = f"\n\n🌐 <b>Web Link:</b> {seo_url}" if seo_url else ""
+        await safe_edit(
+            wm,
+            clean_html[:3700] + extra,
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("📄 Download PDF", callback_data="ai:pdf"), InlineKeyboardButton("🔄 Do Another", callback_data=act)],
+                [InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")],
             ]),
         )
-        return
-
-    # --- 5. AI & Career Tools ---
-    if state and state["action"] in ("ai:ask", "ai:writer", "car:scheme"):
-        if not txt:
-            return
-        ok, _ = await consume_credit(uid, 1)
-        if not ok:
-            await msg.reply_text("❌ Credits khatam! Refer karein ya Pro Pass lein.")
-            return
-        act = state["action"]
-        PENDING_INPUT.pop(uid, None)
-        wm = await msg.reply_text("🧠 AI soch raha hai...")
-
-        if act == "ai:ask":
-            prompt, cat = f"Answer clearly with headings & bullet points in simple Hinglish/English:\n{txt}", "AI Knowledge"
-        elif act == "ai:writer":
-            prompt, cat = f"Write 3 viral Hinglish Hooks, 1 engaging Telegram/Instagram caption, and 10 SEO hashtags for:\n{txt}", "Creator Hooks"
-        else:
-            prompt, cat = f"User profile in India: {txt}\nList top eligible Central/State Government Schemes, Subsidies, Loans or Scholarships with eligibility, benefits & required documents in simple Hinglish.", "Govt Schemes"
-
-        ans_txt, ok_ai, prov = await ask_ai(prompt)
-        seo_url = (await publish_seo_page(txt[:80], ans_txt, cat)) if (ok_ai and act in ("ai:ask", "car:scheme")) else None
-        footer = f"\n\n🌐 <b>Google SEO Page:</b> {seo_url}" if seo_url else ""
-        await wm.edit_text(f"{html.escape(ans_txt[:3500])}{footer}", parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-        return
-
-    if state and state["action"] == "ai:doubt":
-        if not msg.photo:
-            await msg.reply_text("📸 Sawal ki <b>Photo</b> bhejo bhai!", parse_mode=ParseMode.HTML)
-            return
-        ok, _ = await consume_credit(uid, 1)
-        if not ok:
-            await msg.reply_text("❌ Credits khatam!")
-            return
-        PENDING_INPUT.pop(uid, None)
-        wm = await msg.reply_text("📸 Photo padh raha hoon...")
-        tg_file = await msg.photo[-1].get_file()
-        img_bytes = bytes(await tg_file.download_as_bytearray())
-        ans_txt, _, _ = await ask_ai("Solve the question in this image step-by-step in easy Hinglish + English.", image_bytes=img_bytes)
-        await wm.edit_text(f"📝 <b>Solution:</b>\n\n{html.escape(ans_txt[:3600])}", parse_mode=ParseMode.HTML)
         return
 
     if state and state["action"] == "ai:scam" and txt:
         m = re.search(r"(https?://[^\s]+)", txt)
         if not m:
-            await msg.reply_text("❌ Sahi URL bhejo (https://... se shuru):")
+            await msg.reply_text("❌ Sahi URL bhejein (https://...):")
             return
         PENDING_INPUT.pop(uid, None)
-        wm = await msg.reply_text("🛡️ Link scan ho raha hai...")
-        report = await scan_scam_url(m.group(1))
-        await wm.edit_text(report, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        wm = await msg.reply_text("🛡️ Scanning...")
+        rep = await eng.scan_scam_url(m.group(1))
+        await safe_edit(wm, rep, user_footer_kb(lang, "ai:scam"))
         return
 
     if state and state["action"] == "car:ats":
-        ok, _ = await consume_credit(uid, 1)
+        ok, _ = await eng.consume_credit(uid, OWNER_ID, 1)
         if not ok:
-            await msg.reply_text("❌ Credits khatam!")
+            await msg.reply_text(i18n.tr(lang, "no_credits"))
             return
-        wm = await msg.reply_text("📄 Resume analyze ho raha hai...")
-        resume_txt = txt
+        wm = await msg.reply_text("📄 Resume scan ho raha hai...")
+        res_txt = txt
         if msg.document and msg.document.file_name.lower().endswith(".pdf"):
-            tg_file = await msg.document.get_file()
-            pdf_bytes = bytes(await tg_file.download_as_bytearray())
-            resume_txt = await asyncio.to_thread(_extract_pdf_text, pdf_bytes)
-        if not resume_txt or len(resume_txt) < 30:
-            await wm.edit_text("❌ PDF padh nahi paya. Resume text paste karein ya standard PDF bhejein.")
+            tg_f = await msg.document.get_file()
+            res_txt = await asyncio.to_thread(eng._extract_pdf_text, bytes(await tg_f.download_as_bytearray()))
+        if len(res_txt) < 30:
+            await wm.edit_text("❌ Valid PDF ya Resume text bhejein.", reply_markup=user_footer_kb(lang, "car:ats"))
             return
         PENDING_INPUT.pop(uid, None)
-        ans_txt, _, _ = await ask_ai(
-            f"Act as an ATS Resume Expert. Give: 1) ATS Score out of 100, 2) Top 5 missing keywords/fixes, 3) Improved summary in Hinglish/English.\n\nResume:\n{resume_txt[:4500]}"
-        )
-        await wm.edit_text(f"📄 <b>ATS RESUME REPORT:</b>\n\n{html.escape(ans_txt[:3600])}", parse_mode=ParseMode.HTML)
-        return
-
-    if state and state["action"] == "car:quiz" and txt:
-        ok, _ = await consume_credit(uid, 1)
-        if not ok:
-            await msg.reply_text("❌ Credits khatam!")
-            return
-        PENDING_INPUT.pop(uid, None)
-        wm = await msg.reply_text(f"🎯 <b>{html.escape(txt)}</b> par Quiz ban raha hai...", parse_mode=ParseMode.HTML)
-        raw, ok_ai, _ = await ask_ai(
-            f'Create 3 multiple-choice questions on "{txt}". Return ONLY valid JSON array, no markdown: '
-            f'[{{"q":"question","opts":["A","B","C","D"],"ans":0,"exp":"short Hinglish explanation"}}]'
+        ans_raw, ok_ai, _ = await eng.ask_ai(
+            f"Analyze this resume: give ATS score/100, 5 missing keywords/fixes, and improved summary. {i18n.ai_lang_instruction(lang)}\n\n{res_txt[:4500]}"
         )
         if not ok_ai:
-            await wm.edit_text(html.escape(raw))
+            await notify_owner_error(context.bot, uid, "ATS", ans_raw)
+            await safe_edit(wm, i18n.tr(lang, "err_friendly"), user_footer_kb(lang, "car:ats"))
             return
-        clean_json = re.sub(r"```json|```", "", raw).strip()
-        try:
-            qs = json.loads(clean_json)
-            QUIZ_STATE[uid] = {"questions": qs, "score": 0}
-            q0 = qs[0]
-            kb = [[InlineKeyboardButton(f"{chr(65+i)}. {opt[:45]}", callback_data=f"qz:0:{i}:{q0['ans']}")] for i, opt in enumerate(q0["opts"][:4])]
-            await wm.edit_text(f"🎯 <b>Q1/{len(qs)}:</b> {html.escape(q0['q'])}", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
-        except Exception:
-            await wm.edit_text("❌ Quiz format error. Dobara try karein!")
+        LAST_AI_OUTPUT[uid] = ("ATS Resume Report", ans_raw)
+        await safe_edit(wm, i18n.format_ai_html(ans_raw)[:3800], InlineKeyboardMarkup([[InlineKeyboardButton("📄 PDF Report", callback_data="ai:pdf"), InlineKeyboardButton(i18n.tr(lang, "back_main"), callback_data="hub:main")]]))
         return
 
-    # --- 6. Creator & Channel Hub ---
     if state and state["action"] == "cr:add" and txt:
         if "|" not in txt:
             await msg.reply_text("❌ Format: <code>@ChannelUsername | Category</code>", parse_mode=ParseMode.HTML)
@@ -1451,196 +1512,206 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             chat = await context.bot.get_chat(ch_u)
             cnt = await context.bot.get_chat_member_count(ch_u)
-            trust = "🏆 Verified Gold" if cnt >= 5000 else ("✅ Active Channel" if cnt >= 500 else "🌱 Growing")
-            if CHANNELS_COLL is not None:
-                await CHANNELS_COLL.update_one(
+            trust = "🏆 Verified Gold" if cnt >= 5000 else ("✅ Active" if cnt >= 500 else "🌱 Growing")
+            if await eng.ensure_db():
+                await eng.CHANNELS_COLL.update_one(
                     {"username": ch_u.lower()},
                     {"$set": {"username": ch_u.lower(), "display": ch_u, "title": chat.title or ch_u, "desc": chat.description or "", "subs": cnt, "category": cat, "trust": trust, "ts": time.time()}},
                     upsert=True,
                 )
             PENDING_INPUT.pop(uid, None)
             await msg.reply_text(
-                f"✅ <b>Channel Listed!</b>\n• Name: <b>{html.escape(chat.title or ch_u)}</b>\n• Subs: <b>{cnt}</b> ({trust})\n• SEO Page: {SITE_URL}/c/{ch_u.lstrip('@').lower()}",
-                parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                f"✅ <b>Channel Listed!</b>\n• Name: <b>{html.escape(chat.title or ch_u)}</b> ({cnt} subs)\n• SEO URL: {eng.SITE_URL}/c/{ch_u.lstrip('@').lower()}",
+                parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "cr:add"),
             )
         except Exception as e:
-            await msg.reply_text(f"❌ Channel verify nahi ho paya: {e}")
+            await msg.reply_text(f"❌ Verify fail: {e}", reply_markup=user_footer_kb(lang, "cr:add"))
         return
 
     if state and state["action"] == "cr:find" and txt:
         PENDING_INPUT.pop(uid, None)
-        if CHANNELS_COLL is None:
-            await msg.reply_text("MongoDB connected nahi hai.")
+        if not await eng.ensure_db():
+            await msg.reply_text(i18n.tr(lang, "err_friendly"), reply_markup=user_footer_kb(lang))
             return
         regex = re.compile(re.escape(txt), re.IGNORECASE)
-        res = [f"• <b>{html.escape(d['title'])}</b> ({d['display']}) — {d['subs']} subs | {d['trust']}" async for d in CHANNELS_COLL.find({"$or": [{"title": regex}, {"category": regex}, {"desc": regex}]}).sort("subs", -1).limit(8)]
-        await msg.reply_text("🔍 <b>Search Results:</b>\n\n" + ("\n".join(res) or "Koi channel nahi mila."), parse_mode=ParseMode.HTML)
+        res = [f"• <b>{html.escape(d['title'])}</b> ({d['display']}) — {d['subs']} subs | {d['trust']}" async for d in eng.CHANNELS_COLL.find({"$or": [{"title": regex}, {"category": regex}, {"desc": regex}]}).sort("subs", -1).limit(8)]
+        await msg.reply_text("🔍 <b>Channels Found:</b>\n\n" + ("\n".join(res) or "Koi channel nahi mila."), parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "cr:find"))
         return
 
-    if state and state["action"] == "cr:seo" and txt:
-        PENDING_INPUT.pop(uid, None)
-        wm = await msg.reply_text("📡 Channel SEO optimize ho raha hai...")
-        ans_txt, _, _ = await ask_ai(
-            f"Optimize this Telegram channel for Telegram Search & Google SEO. Suggest: 3 Best Channel Titles, 1 High-converting Bio (under 250 chars), and 10 searchable keywords.\nInfo: {txt}"
+    # --- 8. Smart Utility Tools ---
+    if state and state["action"] == "fl:kb_ask":
+        if not txt.isdigit() or int(txt) < 5 or int(txt) > 5000:
+            await msg.reply_text("❌ 5 se 5000 ke beech number likhein (jaise `35`):")
+            return
+        PENDING_INPUT[uid] = {"action": "fl:kb_img", "target_kb": int(txt)}
+        await msg.reply_text(f"🗜️ Ab apni <b>Photo</b> bhejein — exact <b>{txt} KB</b> ke andar compress kar dunga:", parse_mode=ParseMode.HTML)
+        return
+
+    if state and state["action"] == "fl:merge_collect":
+        buf = MERGE_BUF.setdefault(uid, [])
+        if len(buf) >= 15:
+            await msg.reply_text("⚠️ Max 15 files limit! Niche 'Create Merged PDF' dabao.")
+            return
+        if msg.photo:
+            tg_f = await msg.photo[-1].get_file()
+            buf.append(("img", bytes(await tg_f.download_as_bytearray())))
+        elif msg.document and msg.document.file_name.lower().endswith(".pdf"):
+            tg_f = await msg.document.get_file()
+            buf.append(("pdf", bytes(await tg_f.download_as_bytearray())))
+        elif msg.document and msg.document.mime_type and msg.document.mime_type.startswith("image/"):
+            tg_f = await msg.document.get_file()
+            buf.append(("img", bytes(await tg_f.download_as_bytearray())))
+        else:
+            await msg.reply_text("❌ Sirf Photo ya PDF bhejein!")
+            return
+        await msg.reply_text(
+            f"✅ File #{len(buf)} added! Aur bhejein ya niche tap karein:",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"📑 Create Merged PDF ({len(buf)})", callback_data="fl:merge_go")], [InlineKeyboardButton(i18n.tr(lang, "cancel"), callback_data="hub:fl")]]),
         )
-        await wm.edit_text(f"📡 <b>TELEGRAM SEO BOOST:</b>\n\n{html.escape(ans_txt[:3600])}", parse_mode=ParseMode.HTML)
         return
 
-    if state and state["action"] == "cr:esc" and txt:
-        PENDING_INPUT.pop(uid, None)
-        if OWNER_ID:
-            await context.bot.send_message(OWNER_ID, f"🤝 <b>NEW AD-ESCROW</b>\nFrom: {html.escape(user.first_name or '')} (<code>{uid}</code>)\nDetails: {html.escape(txt)}", parse_mode=ParseMode.HTML)
-        await msg.reply_text("✅ Escrow Request Admin ko bhej di gayi hai!")
-        return
-
-    # --- 7. Cyber-Cafe File Tools ---
-    if state and state["action"] in ("file_kb", "file_pass", "file_scan"):
+    if state and state["action"] in ("fl:kb_img", "fl:pass", "fl:scan"):
         if not msg.photo and not (msg.document and msg.document.mime_type and msg.document.mime_type.startswith("image/")):
-            await msg.reply_text("📸 Bhai sirf <b>Photo / Image</b> bhejo!", parse_mode=ParseMode.HTML)
+            await msg.reply_text("📸 Bhai sirf <b>Photo / Image</b> bhejein!", parse_mode=ParseMode.HTML)
             return
-        ok, _ = await consume_credit(uid, 1)
+        ok, _ = await eng.consume_credit(uid, OWNER_ID, 1)
         if not ok:
-            await msg.reply_text("❌ Credits khatam!")
+            await msg.reply_text(i18n.tr(lang, "no_credits"))
             return
-        act, target_kb = state["action"], state.get("target_kb", 50)
+        act, tkb = state["action"], state.get("target_kb", 50)
         PENDING_INPUT.pop(uid, None)
-        wm = await msg.reply_text("⚙️ File process ho rahi hai...")
-        tg_file = await (msg.photo[-1].get_file() if msg.photo else msg.document.get_file())
-        raw_bytes = bytes(await tg_file.download_as_bytearray())
-        STATS["files_done"] += 1
+        wm = await msg.reply_text("⚙️ Processing...")
+        tg_f = await (msg.photo[-1].get_file() if msg.photo else msg.document.get_file())
+        raw = bytes(await tg_f.download_as_bytearray())
+        eng.STATS["files_done"] += 1
 
-        if act == "file_kb":
-            out_bytes = await asyncio.to_thread(_compress_to_target_kb, raw_bytes, target_kb)
-            bio = BytesIO(out_bytes)
-            bio.name = f"compressed_{target_kb}kb.jpg"
-            await msg.reply_document(bio, caption=f"✅ Done! Size: <b>{len(out_bytes)/1024:.1f} KB</b>", parse_mode=ParseMode.HTML)
-        elif act == "file_pass":
-            pdf_bytes = await asyncio.to_thread(_make_passport_a4_pdf, raw_bytes)
-            bio = BytesIO(pdf_bytes)
-            bio.name = "Passport_12_Photos_A4.pdf"
-            await msg.reply_document(bio, caption="🪪 <b>A4 Print-Ready 12 Passport Photos PDF!</b>", parse_mode=ParseMode.HTML)
-        elif act == "file_scan":
-            pdf_bytes = await asyncio.to_thread(_make_camscan_pdf, raw_bytes)
-            bio = BytesIO(pdf_bytes)
-            bio.name = "Clean_Scan_Doc.pdf"
-            await msg.reply_document(bio, caption="📃 <b>Clean CamScanner PDF Ready!</b>", parse_mode=ParseMode.HTML)
+        if act == "fl:kb_img":
+            out_b = await asyncio.to_thread(eng._compress_to_target_kb, raw, tkb)
+            bio = BytesIO(out_b); bio.name = f"photo_{tkb}kb.jpg"
+            await msg.reply_document(bio, caption=f"✅ Done! Size: <b>{len(out_b)/1024:.1f} KB</b>", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "hub:fl"))
+        elif act == "fl:pass":
+            out_b = await asyncio.to_thread(eng._make_passport_a4_pdf, raw)
+            bio = BytesIO(out_b); bio.name = "Passport_12_A4.pdf"
+            await msg.reply_document(bio, caption="🪪 <b>12 Passport Photos A4 PDF Ready!</b>", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "hub:fl"))
+        elif act == "fl:scan":
+            out_b = await asyncio.to_thread(eng._make_camscan_pdf, raw)
+            bio = BytesIO(out_b); bio.name = "Clean_Scan.pdf"
+            await msg.reply_document(bio, caption="📃 <b>CamScanner PDF Ready!</b>", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "hub:fl"))
         await wm.delete()
         return
 
-    # --- 8. Direct Link Auto-Detect ---
-    media_url = is_supported_media_url(txt)
+    if state and state["action"] in ("fl:qr", "fl:tts", "fl:tpdf") and txt:
+        ok, _ = await eng.consume_credit(uid, OWNER_ID, 1)
+        if not ok:
+            await msg.reply_text(i18n.tr(lang, "no_credits"))
+            return
+        act = state["action"]
+        PENDING_INPUT.pop(uid, None)
+        wm = await msg.reply_text("⚡ Taiyaar ho raha hai...")
+        eng.STATS["files_done"] += 1
+
+        if act == "fl:qr":
+            png_b = await asyncio.to_thread(eng._make_qr_png, txt)
+            bio = BytesIO(png_b); bio.name = "qrcode.png"
+            await msg.reply_photo(bio, caption="📲 <b>HD QR Code Ready!</b>", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "fl:qr"))
+        elif act == "fl:tts":
+            mp3_b = await eng.make_tts_voice(txt, lang)
+            bio = BytesIO(mp3_b); bio.name = "AI_Voice.mp3"
+            await msg.reply_audio(bio, title="AI Voice", caption="🎙️ <b>Studio AI Voice Ready!</b>", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "fl:tts"))
+        elif act == "fl:tpdf":
+            pdf_b = await asyncio.to_thread(eng._make_clean_text_pdf, "Document Notes", txt)
+            bio = BytesIO(pdf_b); bio.name = "Notes.pdf"
+            await msg.reply_document(bio, caption="📝 <b>Clean PDF Ready!</b>", parse_mode=ParseMode.HTML, reply_markup=user_footer_kb(lang, "fl:tpdf"))
+        await wm.delete()
+        return
+
+    # --- 9. Direct Link Auto-Detect ---
+    media_url = eng.is_supported_media_url(txt)
     if media_url:
-        h = url_hash(media_url)
-        await msg.reply_text(
-            "🎬 <b>Video Link Mil Gaya!</b> Format chuno:",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⚡ Fast MP4", callback_data=f"dl:fast:{h}"), InlineKeyboardButton("🎬 HD MP4", callback_data=f"dl:hd:{h}")],
-                [InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"dl:mp3:{h}"), InlineKeyboardButton("🖼️ Thumbnail", callback_data=f"dl:thumb:{h}")],
-            ]),
-        )
+        await send_quality_picker(msg, media_url, is_edit=False)
 
 
 # ================= GOOGLE SEO WEB PORTAL =================
 
 async def web_home(request):
     posts_html, chans_html = "", ""
-    if SEO_COLL is not None:
-        async for doc in SEO_COLL.find().sort("ts", -1).limit(15):
+    if eng.SEO_COLL is not None:
+        async for doc in eng.SEO_COLL.find().sort("ts", -1).limit(15):
             posts_html += f'<li><a href="/p/{doc["slug"]}">{html.escape(doc["title"])}</a> <small>({html.escape(doc.get("category", "Guide"))})</small></li>'
-    if CHANNELS_COLL is not None:
-        async for doc in CHANNELS_COLL.find().sort("subs", -1).limit(15):
-            chans_html += f'<li><a href="/c/{doc["username"].lstrip("@")}">{html.escape(doc["title"])}</a> — {doc["subs"]} subs ({html.escape(doc["category"])})</li>'
+    if eng.CHANNELS_COLL is not None:
+        async for doc in eng.CHANNELS_COLL.find().sort("subs", -1).limit(15):
+            chans_html += f'<li><a href="/c/{doc["username"].lstrip("@")}">{html.escape(doc["title"])}</a> — {doc["subs"]} subs</li>'
 
     page = f"""<!DOCTYPE html><html lang="en"><head>
     <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>TG-SuperHub Pro — AI, Downloader, Govt Schemes & Channel Directory</title>
-    <meta name="description" content="Free AI research, Govt scheme finder, Cyber-Cafe PDF tools, Video Downloader & Verified Telegram Channels.">
+    <title>TG-SuperHub Pro — AI, Video Downloader, Govt Schemes & Directory</title>
     <style>body{{font-family:system-ui,sans-serif;max-width:800px;margin:30px auto;padding:0 16px;line-height:1.65;color:#111}}
     .btn{{display:inline-block;background:#0088cc;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:700}}
-    .card{{background:#f5f7fa;padding:16px;border-radius:10px;margin:16px 0}}</style>
-    </head><body>
+    .card{{background:#f5f7fa;padding:16px;border-radius:10px;margin:16px 0}}</style></head><body>
     <h1>🚀 TG-SuperHub Pro Portal</h1>
-    <p>All-in-One Video Downloader, AI Doubt Solver, Govt Schemes, Exam Tools & Verified Telegram Channels.</p>
     <p><a class="btn" href="https://t.me/{BOT_USERNAME}">📲 Open Telegram Bot</a></p>
     <div class="card"><h2>📡 Verified Telegram Channels</h2><ul>{chans_html or '<li>Submit your channel via bot!</li>'}</ul></div>
-    <div class="card"><h2>📚 Latest AI Guides & Govt Schemes</h2><ul>{posts_html or '<li>Guides updating daily...</li>'}</ul></div>
+    <div class="card"><h2>📚 Latest Guides & Govt Schemes</h2><ul>{posts_html or '<li>Updating daily...</li>'}</ul></div>
     </body></html>"""
     return web.Response(text=page, content_type="text/html")
 
 
 async def web_seo_post(request):
     slug = request.match_info["slug"]
-    doc = await SEO_COLL.find_one({"slug": slug}) if SEO_COLL is not None else None
+    doc = await eng.SEO_COLL.find_one({"slug": slug}) if eng.SEO_COLL is not None else None
     if not doc:
         return web.Response(text="Not Found", status=404)
     title = html.escape(doc["title"])
     body = html.escape(doc["body"]).replace("\n", "<br>")
-    page = f"""<!DOCTYPE html><html lang="en"><head>
-    <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>{title} | TG-SuperHub</title>
-    <meta name="description" content="{html.escape(doc['body'][:155])}">
-    <style>body{{font-family:system-ui,sans-serif;max-width:780px;margin:30px auto;padding:0 16px;line-height:1.7}}
-    .btn{{display:inline-block;background:#0088cc;color:#fff;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:700}}</style>
-    </head><body><h1>{title}</h1><p>{body}</p><hr>
-    <p><a class="btn" href="https://t.me/{BOT_USERNAME}">🚀 Use This Tool Free on Telegram</a></p></body></html>"""
+    page = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title></head>
+    <body style="font-family:system-ui;max-width:780px;margin:30px auto;padding:0 16px;line-height:1.7">
+    <h1>{title}</h1><p>{body}</p><hr><p><a href="https://t.me/{BOT_USERNAME}">🚀 Open on Telegram</a></p></body></html>"""
     return web.Response(text=page, content_type="text/html")
 
 
 async def web_channel_page(request):
     uname = "@" + request.match_info["uname"].lower().lstrip("@")
-    doc = await CHANNELS_COLL.find_one({"username": uname}) if CHANNELS_COLL is not None else None
+    doc = await eng.CHANNELS_COLL.find_one({"username": uname}) if eng.CHANNELS_COLL is not None else None
     if not doc:
-        return web.Response(text="Channel Not Found", status=404)
-    title = html.escape(doc["title"])
-    desc = html.escape(doc.get("desc") or f"Join {doc['title']} on Telegram")
-    page = f"""<!DOCTYPE html><html lang="en"><head>
-    <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>{title} ({doc['display']}) — Telegram Channel</title>
-    <meta name="description" content="{desc[:155]}">
-    <style>body{{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.6}}
-    .btn{{display:inline-block;background:#0088cc;color:#fff;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:700}}</style>
-    </head><body><h1>📡 {title}</h1>
-    <p><b>Username:</b> {html.escape(doc['display'])} | <b>Subscribers:</b> {doc['subs']} | <b>Badge:</b> {html.escape(doc['trust'])}</p>
-    <p>{desc}</p><p><a class="btn" href="https://t.me/{uname.lstrip('@')}">📲 Join Telegram Channel</a></p></body></html>"""
+        return web.Response(text="Not Found", status=404)
+    page = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>{html.escape(doc['title'])}</title></head>
+    <body style="font-family:system-ui;max-width:720px;margin:40px auto;padding:0 16px">
+    <h1>📡 {html.escape(doc['title'])}</h1><p>{doc['subs']} subscribers</p>
+    <p><a href="https://t.me/{uname.lstrip('@')}">📲 Join Channel</a></p></body></html>"""
     return web.Response(text=page, content_type="text/html")
 
 
 async def web_sitemap(request):
-    urls = [f"<url><loc>{SITE_URL}/</loc></url>"]
-    if SEO_COLL is not None:
-        async for doc in SEO_COLL.find({}, {"slug": 1}).sort("ts", -1).limit(500):
-            urls.append(f"<url><loc>{SITE_URL}/p/{doc['slug']}</loc></url>")
-    if CHANNELS_COLL is not None:
-        async for doc in CHANNELS_COLL.find({}, {"username": 1}).sort("ts", -1).limit(500):
-            urls.append(f"<url><loc>{SITE_URL}/c/{doc['username'].lstrip('@')}</loc></url>")
-    xml = f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{"".join(urls)}</urlset>'
-    return web.Response(text=xml, content_type="application/xml")
+    urls = [f"<url><loc>{eng.SITE_URL}/</loc></url>"]
+    if eng.SEO_COLL is not None:
+        async for doc in eng.SEO_COLL.find({}, {"slug": 1}).sort("ts", -1).limit(500):
+            urls.append(f"<url><loc>{eng.SITE_URL}/p/{doc['slug']}</loc></url>")
+    if eng.CHANNELS_COLL is not None:
+        async for doc in eng.CHANNELS_COLL.find({}, {"username": 1}).sort("ts", -1).limit(500):
+            urls.append(f"<url><loc>{eng.SITE_URL}/c/{doc['username'].lstrip('@')}</loc></url>")
+    return web.Response(text=f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{"".join(urls)}</urlset>', content_type="application/xml")
 
 
 async def web_robots(request):
-    return web.Response(text=f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}/sitemap.xml\n")
+    return web.Response(text=f"User-agent: *\nAllow: /\nSitemap: {eng.SITE_URL}/sitemap.xml\n")
 
 
 async def web_claim_reward(request):
     token = request.match_info["token"]
-    if CLAIMS_COLL is None or USERS_COLL is None:
+    if eng.CLAIMS_COLL is None:
         return web.Response(text="Database Error", status=500)
-    claim = await CLAIMS_COLL.find_one({"token": token, "used": False})
+    claim = await eng.CLAIMS_COLL.find_one({"token": token, "used": False})
     if not claim:
-        return web.Response(text="Link already used or expired!", status=400)
-    await CLAIMS_COLL.update_one({"token": token}, {"$set": {"used": True}})
+        return web.Response(text="Expired!", status=400)
+    await eng.CLAIMS_COLL.update_one({"token": token}, {"$set": {"used": True}})
     uid = claim["user_id"]
-    await USERS_COLL.update_one({"user_id": uid}, {"$inc": {"credits": 5}})
+    await eng.update_user_field(uid, {}, inc={"credits": 5})
     if BOT_REF:
         try:
             await BOT_REF.send_message(uid, "🎉 <b>+5 Free Credits</b> add ho gaye!", parse_mode=ParseMode.HTML)
         except Exception:
             pass
-    return web.Response(
-        text=f"<h2>✅ +5 Credits Added!</h2><p><a href='https://t.me/{BOT_USERNAME}'>Return to Telegram Bot</a></p>",
-        content_type="text/html",
-    )
+    return web.Response(text=f"<h2>✅ +5 Credits Added!</h2><a href='https://t.me/{BOT_USERNAME}'>Back to Bot</a>", content_type="text/html")
 
 
 # ================= MAIN =================
@@ -1650,11 +1721,7 @@ async def main():
     if not BOT_TOKEN:
         raise ValueError("BOT_TOKEN zaroori hai!")
 
-    if YT_COOKIES:
-        with open(COOKIES_PATH, "w", encoding="utf-8") as f:
-            f.write(YT_COOKIES)
-
-    await init_db()
+    await eng.init_db()
 
     req = HTTPXRequest(connection_pool_size=256, read_timeout=60.0, write_timeout=60.0, connect_timeout=20.0, pool_timeout=60.0)
     app = ApplicationBuilder().token(BOT_TOKEN).request(req).concurrent_updates(True).build()
@@ -1663,7 +1730,17 @@ async def main():
     me = await app.bot.get_me()
     BOT_USERNAME = me.username
 
+    await app.bot.set_my_commands([
+        BotCommand("start", "🏠 Main Studio Menu"),
+        BotCommand("ai", "🤖 Continuous AI Chat"),
+        BotCommand("dl", "🎬 Video & Song Downloader"),
+        BotCommand("quiz", "🎯 Custom Quiz Builder"),
+        BotCommand("tools", "🧰 Smart Utility Tools"),
+        BotCommand("support", "🆘 Help & Report Issue"),
+    ])
+
     app.add_handler(CommandHandler(["start", "menu", "help"], cmd_start, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler(["ai", "dl", "quiz", "tools", "support"], cmd_shortcut, filters=filters.ChatType.PRIVATE))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, message_router))
 
