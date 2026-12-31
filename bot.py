@@ -1,5 +1,6 @@
 
 import os
+import gc
 import re
 import html
 import json
@@ -44,7 +45,8 @@ PLANS = {
     "lt": {"label": "Lifetime VIP", "days": 3650, "price": 499},
 }
 
-MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "2"))
+# Strict 1 concurrent worker on Render Free 512MB so RAM NEVER fills up!
+MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "1"))
 DL_SEMAPHORE = asyncio.Semaphore(MAX_WORKERS)
 ACTIVE_USER_JOBS: set[int] = set()
 WAITING_QUEUE_COUNT = 0
@@ -227,43 +229,43 @@ def build_pro_menu(user: dict) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), InlineKeyboardMarkup(kb)
 
 
-# ================= ANIMATED MULTI-ENGINE DOWNLOADER =================
+# ================= FAST SPLIT DOWNLOADER (YT MULTI-QUALITY vs OTHER INSTANT ORG) =================
 
 async def send_quality_picker(bot, uid: int, url: str, msg_obj=None):
     h = eng.url_hash(url)
-    loader_msg = await safe_send(
-        bot, uid,
-        "🔍 <b>SCANNING MEDIA LINK...</b>\n<code>🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜</code> <b>20%</b>",
-    )
-    info, _ = await eng.inspect_available_qualities(url)
+
+    # 1. NON-YOUTUBE LINKS: INSTANT 0.05s MENU (Original Quality + MP3, Zero Scan Delay!)
+    if not eng.is_youtube_url(url):
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🎬 Original Quality (Fast)", callback_data=f"dl:do:{h}:org"), InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"dl:do:{h}:mp3")],
+            [InlineKeyboardButton("◀️ Back", callback_data="hub:dl"), InlineKeyboardButton("🏠 Home", callback_data="hub:main")],
+        ])
+        await safe_send(bot, uid, "⚡ <b>Media Link Ready</b>\nSelect format to download:", kb)
+        return
+
+    # 2. YOUTUBE LINKS: Scan & Show Multiple Qualities!
+    loader_msg = await safe_send(bot, uid, "🔍 <b>Scanning YouTube Qualities...</b>\n<code>🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜</code> <b>20%</b>")
+    info, _ = await eng.inspect_youtube_qualities(url)
 
     if not info:
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("⚡ Fast MP4", callback_data=f"dl:do:{h}:fast"), InlineKeyboardButton("🎬 HD MP4", callback_data=f"dl:do:{h}:hd")],
-            [InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"dl:do:{h}:mp3"), InlineKeyboardButton("🖼️ Thumbnail", callback_data=f"dl:do:{h}:thumb")],
+            [InlineKeyboardButton("⚡ 480p Fast", callback_data=f"dl:do:{h}:480"), InlineKeyboardButton("🎬 720p HD", callback_data=f"dl:do:{h}:720")],
+            [InlineKeyboardButton("🎬 360p Lite", callback_data=f"dl:do:{h}:360"), InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"dl:do:{h}:mp3")],
+            [InlineKeyboardButton("🖼️ HD Thumbnail", callback_data=f"dl:do:{h}:thumb")],
             [InlineKeyboardButton("◀️ Back", callback_data="hub:dl"), InlineKeyboardButton("🏠 Home", callback_data="hub:main")],
         ])
-        await safe_edit(loader_msg, "🎬 <b>Media Link Ready</b>\nSelect format to download:", kb, bot=bot, uid=uid)
+        await safe_edit(loader_msg, "🎬 <b>YouTube Link Ready</b>\nSelect format:", kb, bot=bot, uid=uid)
         return
 
     eng.FORMAT_STORE[h] = info
-    if len(eng.FORMAT_STORE) > 3000:
+    if len(eng.FORMAT_STORE) > 2000:
         eng.FORMAT_STORE.pop(next(iter(eng.FORMAT_STORE)))
-
-    fb = info.get("fallback")
-    if fb and fb.get("image_url") and not fb.get("video_url"):
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🖼️ Download HD Photo", callback_data=f"dl:do:{h}:photo")],
-            [InlineKeyboardButton("◀️ Back", callback_data="hub:dl"), InlineKeyboardButton("🏠 Home", callback_data="hub:main")],
-        ])
-        await safe_edit(loader_msg, f"🖼️ <b>{html.escape(info['title'][:80])}</b>\nTap below to download HD Photo:", kb, bot=bot, uid=uid)
-        return
 
     kb_rows, row = [], []
     for ch in info["choices"]:
         sz_mb = ch["size"] / (1024 * 1024) if ch["size"] else 0
         sz_txt = f" ({sz_mb:.0f}MB)" if sz_mb > 0 else ""
-        link_tag = " 🔗" if sz_mb > 48 else ""
+        link_tag = " 🔗" if sz_mb > 28 else ""
         row.append(InlineKeyboardButton(f"🎬 {ch['height']}p{sz_txt}{link_tag}", callback_data=f"dl:do:{h}:{ch['height']}"))
         if len(row) == 2:
             kb_rows.append(row)
@@ -272,24 +274,25 @@ async def send_quality_picker(bot, uid: int, url: str, msg_obj=None):
         kb_rows.append(row)
 
     if not info["choices"]:
-        kb_rows.append([InlineKeyboardButton("⚡ Fast MP4", callback_data=f"dl:do:{h}:fast"), InlineKeyboardButton("🎬 HD MP4", callback_data=f"dl:do:{h}:hd")])
+        kb_rows.append([InlineKeyboardButton("⚡ 480p Fast", callback_data=f"dl:do:{h}:480"), InlineKeyboardButton("🎬 720p HD", callback_data=f"dl:do:{h}:720")])
 
     kb_rows.append([InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"dl:do:{h}:mp3"), InlineKeyboardButton("🖼️ HD Thumbnail", callback_data=f"dl:do:{h}:thumb")])
     kb_rows.append([InlineKeyboardButton("◀️ Back", callback_data="hub:dl"), InlineKeyboardButton("🏠 Home", callback_data="hub:main")])
 
     dur_s = f"⏱️ Duration: {int(info['dur'])//60}:{int(info['dur'])%60:02d}\n" if info["dur"] else ""
-    await safe_edit(loader_msg, f"🎬 <b>{html.escape(info['title'][:85])}</b>\n{dur_s}\n👇 <b>Select preferred quality:</b>", InlineKeyboardMarkup(kb_rows), bot=bot, uid=uid)
+    await safe_edit(loader_msg, f"🎬 <b>{html.escape(info['title'][:85])}</b>\n{dur_s}\n👇 <b>Select YouTube Quality:</b>", InlineKeyboardMarkup(kb_rows), bot=bot, uid=uid)
 
 
-async def _deliver_fallback_media(bot, chat_id: int, status_mid: int, url: str, title: str, choice: str, fkb, cache_key: str) -> bool:
-    fb = await eng.fetch_fallback_direct_media(url)
+async def _deliver_fast_api_media(bot, chat_id: int, status_mid: int, url: str, choice: str, fkb, cache_key: str) -> bool:
+    """Delivers via fast APIs (fxtwitter / tikwm / Facebook HD / Insta video) using ~2MB RAM."""
+    fb = await eng.fetch_fast_social_api(url)
     if not fb:
         return False
 
-    if choice in ("photo", "thumb") and (fb.get("image_url") or fb.get("thumb")):
-        img_u = fb.get("image_url") or fb.get("thumb")
+    title = fb.get("title") or "Media"
+    if fb.get("image_url") and not fb.get("video_url"):
         try:
-            await bot.send_photo(chat_id, img_u, caption=f"🖼️ <b>{html.escape(title[:75])}</b>\n@{BOT_USERNAME}", parse_mode=ParseMode.HTML, reply_markup=fkb)
+            await bot.send_photo(chat_id, fb["image_url"], caption=f"🖼️ <b>{html.escape(title[:75])}</b>\n@{BOT_USERNAME}", parse_mode=ParseMode.HTML, reply_markup=fkb)
             await bot.delete_message(chat_id, status_mid)
             return True
         except Exception:
@@ -304,8 +307,9 @@ async def _deliver_fallback_media(bot, chat_id: int, status_mid: int, url: str, 
             pass
 
     v_url = fb.get("video_url")
-    if v_url:
+    if v_url and choice != "mp3":
         cap = f"⚡ <b>{html.escape(title[:80])}</b>\n@{BOT_USERNAME}"
+        # 1. Try Telegram direct CDN fetch (0 MB Render RAM!)
         try:
             sent = await bot.send_video(chat_id, v_url, caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True, reply_markup=fkb)
             if eng.CACHE_COLL is not None and sent.video:
@@ -313,27 +317,34 @@ async def _deliver_fallback_media(bot, chat_id: int, status_mid: int, url: str, 
             await bot.delete_message(chat_id, status_mid)
             return True
         except Exception:
+            pass
+
+        # 2. Stream in 64KB chunks to disk (max 28MB, <1MB RAM!)
+        tmp_p = f"/tmp/fb_{secrets.token_hex(5)}.mp4"
+        try:
+            if await eng.stream_url_to_file(v_url, tmp_p, max_mb=28):
+                with open(tmp_p, "rb") as f:
+                    sent = await bot.send_video(chat_id, f, caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True, reply_markup=fkb)
+                if eng.CACHE_COLL is not None and sent.video:
+                    await eng.CACHE_COLL.update_one({"cache_key": cache_key}, {"$set": {"cache_key": cache_key, "file_id": sent.video.file_id, "title": title, "ts": time.time()}}, upsert=True)
+                await bot.delete_message(chat_id, status_mid)
+                return True
+        except Exception:
+            pass
+        finally:
             try:
-                async with ClientSession(timeout=ClientTimeout(total=45)) as sess:
-                    async with sess.get(v_url) as r:
-                        if r.status == 200:
-                            raw = await r.read()
-                            if 0 < len(raw) <= 47 * 1024 * 1024:
-                                bio = BytesIO(raw); bio.name = "video.mp4"
-                                sent = await bot.send_video(chat_id, bio, caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True, reply_markup=fkb)
-                                if eng.CACHE_COLL is not None and sent.video:
-                                    await eng.CACHE_COLL.update_one({"cache_key": cache_key}, {"$set": {"cache_key": cache_key, "file_id": sent.video.file_id, "title": title, "ts": time.time()}}, upsert=True)
-                                await bot.delete_message(chat_id, status_mid)
-                                return True
+                os.remove(tmp_p)
             except Exception:
                 pass
-            await bot.edit_message_text(
-                chat_id=chat_id, message_id=status_mid,
-                text=f"⚡ <b>{html.escape(title[:75])}</b>\n\n📦 High-speed HD stream ready! Tap below to download directly:",
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📥 Download HD Video", url=v_url)], [InlineKeyboardButton("◀️ Back", callback_data="hub:dl"), InlineKeyboardButton("🏠 Home", callback_data="hub:main")]]),
-            )
-            return True
+
+        # 3. >28MB -> Instant Direct HD Button (0MB RAM!)
+        await bot.edit_message_text(
+            chat_id=chat_id, message_id=status_mid,
+            text=f"⚡ <b>{html.escape(title[:75])}</b>\n\n📦 High-speed HD link ready! Tap below to download directly:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📥 Download Original HD", url=v_url)], [InlineKeyboardButton("◀️ Back", callback_data="hub:dl"), InlineKeyboardButton("🏠 Home", callback_data="hub:main")]]),
+        )
+        return True
     return False
 
 
@@ -344,7 +355,8 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
     fkb = step_kb(lang, "hub:dl", "dl:vid")
 
     try:
-        if eng.CACHE_COLL is not None and choice not in ("thumb", "photo"):
+        # 1. Instant MongoDB Cache
+        if eng.CACHE_COLL is not None and choice != "thumb":
             cached = await eng.CACHE_COLL.find_one({"cache_key": cache_key})
             if cached and cached.get("file_id"):
                 eng.STATS["cache_hits"] += 1
@@ -374,28 +386,41 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
             info = eng.FORMAT_STORE.get(eng.url_hash(url)) or {}
             title = info.get("title") or "Media"
 
-            if choice in ("thumb", "photo"):
-                thumb = info.get("thumb") or (info.get("fallback") or {}).get("image_url")
-                if not thumb:
-                    fresh, _ = await eng.inspect_available_qualities(url)
-                    thumb = fresh.get("thumb") if fresh else None
+            if choice == "thumb":
+                thumb = info.get("thumb")
+                if not thumb and eng.is_youtube_url(url):
+                    vid = eng.extract_yt_id(url)
+                    if vid:
+                        thumb = f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg"
                 if thumb:
-                    await bot.send_photo(chat_id, thumb, caption=f"🖼️ <b>{html.escape(title[:75])}</b>\n@{BOT_USERNAME}", parse_mode=ParseMode.HTML, reply_markup=fkb)
-                    await bot.delete_message(chat_id, status_mid)
+                    try:
+                        await bot.send_photo(chat_id, thumb, caption=f"🖼️ <b>{html.escape(title[:75])}</b>\n@{BOT_USERNAME}", parse_mode=ParseMode.HTML, reply_markup=fkb)
+                        await bot.delete_message(chat_id, status_mid)
+                        eng.record_dl_time(user_id)
+                        return
+                    except Exception:
+                        pass
+
+            # 2. For Non-YouTube: Try Ultra-Fast Direct Social API FIRST (<1s, ~2MB RAM!)
+            if not eng.is_youtube_url(url):
+                if await _deliver_fast_api_media(bot, chat_id, status_mid, url, choice, fkb, cache_key):
+                    eng.STATS["downloads"] += 1
                     eng.record_dl_time(user_id)
+                    await eng.update_user_field(user_id, {}, inc={"total_dl": 1})
                     return
 
+            # 3. For YouTube: Check direct progressive URL (<28MB) or Direct Link (>28MB)
             direct_url = None
             if choice.isdigit():
                 for ch in info.get("choices", []):
                     if ch["height"] == int(choice) and ch.get("url"):
-                        if ch["size"] == 0 or ch["size"] < 47 * 1024 * 1024:
+                        if ch["size"] == 0 or ch["size"] < 27 * 1024 * 1024:
                             direct_url = ch["url"]
-                        elif ch["size"] >= 48 * 1024 * 1024:
+                        else:
                             eng.record_dl_time(user_id)
                             await bot.edit_message_text(
                                 chat_id=chat_id, message_id=status_mid,
-                                text=f"📦 <b>{choice}p HD Stream Ready!</b>\nFile size exceeds 50MB Telegram limit — tap below for instant full-speed download:",
+                                text=f"📦 <b>{choice}p HD Stream Ready!</b>\nFile size is large — tap below for instant full-speed download:",
                                 parse_mode=ParseMode.HTML,
                                 reply_markup=InlineKeyboardMarkup([
                                     [InlineKeyboardButton("📥 Direct Fast Download", url=ch["url"])],
@@ -407,10 +432,6 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
             cap = f"✅ <b>{html.escape(title[:80])}</b>\n@{BOT_USERNAME}"
             if direct_url:
                 try:
-                    await bot.edit_message_text(chat_id=chat_id, message_id=status_mid, text="🚀 <b>Streaming directly to Telegram...</b>\n<code>🟩🟩🟩🟩🟩🟩🟩🟩⬜⬜</code> <b>80%</b>", parse_mode=ParseMode.HTML)
-                except Exception:
-                    pass
-                try:
                     sent = await bot.send_video(chat_id, direct_url, caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True, reply_markup=fkb)
                     eng.STATS["downloads"] += 1
                     eng.record_dl_time(user_id)
@@ -421,6 +442,7 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
                 except Exception:
                     pass
 
+            # 4. Low-RAM yt-dlp with Live Progress Bar
             async def on_dl_progress(pct: float, sz: str, spd: str, eta: str):
                 filled = max(1, min(10, int(pct // 10)))
                 bar = "🟩" * filled + "⬜" * (10 - filled)
@@ -440,8 +462,8 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
                 except Exception:
                     pass
 
-            await on_dl_progress(10, "Checking", "Fast", "00:05")
-            h_val = int(choice) if choice.isdigit() else (480 if choice == "fast" else None)
+            await on_dl_progress(10, "Connecting", "Fast", "00:05")
+            h_val = int(choice) if choice.isdigit() else None
             out_prefix = f"/tmp/tgdl_{user_id}_{int(time.time())}"
             file_path, reason = await eng.download_with_progress(url, h_val, choice == "mp3", out_prefix, progress_cb=on_dl_progress)
 
@@ -475,21 +497,29 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
                     except Exception:
                         pass
             else:
-                delivered = await _deliver_fallback_media(bot, chat_id, status_mid, url, title, choice, fkb, cache_key)
-                if delivered:
-                    eng.STATS["downloads"] += 1
-                    eng.record_dl_time(user_id)
-                    await eng.update_user_field(user_id, {}, inc={"total_dl": 1})
-                    return
+                # 5. Final Invidious / Web Mirror Clean Fallback (Zero Errors!)
+                if eng.is_youtube_url(url):
+                    inv = await eng.fetch_youtube_invidious_fallback(url)
+                    if inv and inv.get("choices"):
+                        best_u = inv["choices"][0]["url"]
+                        eng.record_dl_time(user_id)
+                        await bot.edit_message_text(
+                            chat_id=chat_id, message_id=status_mid,
+                            text=f"⚡ <b>{html.escape(inv['title'][:75])}</b>\n\nHigh-speed stream ready! Tap below to download directly:",
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📥 Direct Fast Download", url=best_u)], [InlineKeyboardButton("◀️ Back", callback_data="hub:dl"), InlineKeyboardButton("🏠 Home", callback_data="hub:main")]]),
+                        )
+                        return
 
                 await notify_owner_error(bot, user_id, f"Downloader ({choice})", f"{url} -> {reason}")
+                msg_note = (
+                    "📦 File 28MB se badi hai — niche Fast Web Downloader se direct full HD me download karein:"
+                    if reason == "TOO_LARGE"
+                    else "⚡ Is link par security lock hai — niche Fast Web Downloader se 1-tap me download karein:"
+                )
                 await bot.edit_message_text(
                     chat_id=chat_id, message_id=status_mid,
-                    text=(
-                        f"⚡ <b>INSTANT WEB MIRROR READY</b>\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"Is link par high-traffic / security lock hai. Niche button se bina kisi limit ke direct fast download karein:"
-                    ),
+                    text=f"⚡ <b>FAST WEB DOWNLOADER READY</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n{msg_note}",
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([
                         [InlineKeyboardButton("🌐 Open Fast Web Downloader", url="https://cobalt.tools/")],
@@ -499,6 +529,7 @@ async def run_video_download(bot, chat_id: int, status_mid: int, url: str, choic
                 )
     finally:
         ACTIVE_USER_JOBS.discard(user_id)
+        gc.collect()
 
 
 # ================= COMMANDS =================
@@ -669,10 +700,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit(
                 query.message,
                 f"🎬 <b>MEDIA DOWNLOAD STUDIO</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"▸ <b>Platforms:</b> Instagram, TikTok (No Watermark), Facebook, X, Pinterest, Reddit, Threads, SoundCloud, YouTube & 1000+ sites\n"
-                f"▸ <b>Song Search:</b> Search any song by name & download MP3\n"
-                f"▸ <b>Video to MP3 & Direct File Uploader</b>\n"
-                f"▸ <b>Speed Limit:</b> <code>{cd_txt}</code>",
+                f"▸ <b>YouTube:</b> Multiple Qualities (1080p/720p/480p/360p/MP3)\n"
+                f"▸ <b>Insta, FB, TikTok, X, Pinterest, Reddit:</b> Instant Original Quality & MP3\n"
+                f"▸ <b>Song Search, Video-to-MP3 & Direct File Upload</b>\n"
+                f"▸ <b>Cooldown:</b> <code>{cd_txt}</code>",
                 InlineKeyboardMarkup([
                     [InlineKeyboardButton("🎥 Video / Reel Link", callback_data="dl:vid"), InlineKeyboardButton("🎵 Song Search (MP3)", callback_data="dl:sng")],
                     [InlineKeyboardButton("🎧 Video to MP3", callback_data="dl:v2a"), InlineKeyboardButton("🖼️ HD Thumbnail", callback_data="dl:th")],
@@ -688,7 +719,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "dl:vid": "🎥 <b>Video / Reel / Photo Downloader</b>\n\nPaste link from Instagram, TikTok, X, Facebook, Pinterest, Reddit or YouTube:",
                 "dl:sng": "🎵 <b>Music Search</b>\n\nEnter song name (e.g. <code>Kesariya Arijit Singh</code>):",
                 "dl:th": "🖼️ <b>HD Thumbnail Grabber</b>\n\nPaste any video or post link:",
-                "dl:dir": "🔗 <b>Direct URL Uploader</b>\n\nPaste a direct <code>.mp4 / .pdf / .mp3 / .zip</code> link (max 45MB):",
+                "dl:dir": "🔗 <b>Direct URL Uploader</b>\n\nPaste a direct <code>.mp4 / .pdf / .mp3 / .zip</code> link (max 28MB):",
                 "dl:v2a": "🎧 <b>Video to MP3 Extractor</b>\n\nUpload or forward any video file (max 20MB):",
             }
             await safe_edit(query.message, prompts[data], cancel_kb(lang, "hub:dl"), bot=bot, uid=uid)
@@ -730,7 +761,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ACTIVE_USER_JOBS.add(uid)
             m = await safe_edit(
                 query.message,
-                f"⚡ <b>INITIALIZING ENGINE ({choice})</b>\n<code>🟩⬜⬜⬜⬜⬜⬜⬜⬜⬜</code> <b>10%</b>\nCredits remaining: <b>{rem}</b>",
+                f"⚡ <b>INITIALIZING ENGINE ({choice.upper()})</b>\n<code>🟩⬜⬜⬜⬜⬜⬜⬜⬜⬜</code> <b>10%</b>\nCredits remaining: <b>{rem}</b>",
                 bot=bot, uid=uid,
             )
             mid = m.message_id if hasattr(m, "message_id") else query.message.message_id
@@ -1157,11 +1188,23 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"• <b>Stats:</b> DL={eng.STATS['downloads']} (Hits: {eng.STATS['cache_hits']}) | AI={eng.STATS['ai_queries']}",
                 InlineKeyboardMarkup([
                     [InlineKeyboardButton("🩺 System Diagnostics", callback_data="adm:test"), InlineKeyboardButton("🍪 Upload YT Cookies", callback_data="adm:cookies")],
-                    [InlineKeyboardButton("📢 Broadcast All", callback_data="adm:bc"), InlineKeyboardButton("🎟️ Create Coupon", callback_data="adm:coup")],
-                    [InlineKeyboardButton("👑 Grant Pro / Credits", callback_data="adm:grant"), InlineKeyboardButton("🏠 Home", callback_data="hub:main")],
+                    [InlineKeyboardButton("🗑️ Clear YT Cookies", callback_data="adm:delcook"), InlineKeyboardButton("📢 Broadcast All", callback_data="adm:bc")],
+                    [InlineKeyboardButton("🎟️ Create Coupon", callback_data="adm:coup"), InlineKeyboardButton("👑 Grant Pro / Credits", callback_data="adm:grant")],
+                    [InlineKeyboardButton("🏠 Home", callback_data="hub:main")],
                 ]),
                 bot=bot, uid=uid,
             )
+            return
+
+        if data == "adm:delcook" and uid == OWNER_ID:
+            if os.path.exists(eng.COOKIES_PATH):
+                try:
+                    os.remove(eng.COOKIES_PATH)
+                except Exception:
+                    pass
+            if await eng.ensure_db():
+                await eng.SETTINGS_COLL.delete_one({"_id": "yt_cookies"})
+            await safe_edit(query.message, "🗑️ <b>YouTube Cookies Cleared!</b>", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back", callback_data="hub:adm")], [InlineKeyboardButton("🏠 Home", callback_data="hub:main")]]), bot=bot, uid=uid)
             return
 
         if data == "adm:test" and uid == OWNER_ID:
@@ -1183,7 +1226,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"• <b>MongoDB:</b> {'🟢 Ping OK' if db_ok else '🔴 ' + html.escape(eng.DB_LAST_ERROR[:100])}\n"
                 f"• <b>Gemini AI:</b> {html.escape(gem_st)}\n"
                 f"• <b>Groq AI:</b> {html.escape(groq_st)}\n"
-                f"• <b>yt-dlp:</b> <code>{html.escape(yt_v)}</code> | Cookies: {'🟢 Yes' if os.path.exists(eng.COOKIES_PATH) else '🟡 No'}",
+                f"• <b>yt-dlp:</b> <code>{html.escape(yt_v)}</code> | Cookies: {'🟢 Valid' if os.path.exists(eng.COOKIES_PATH) else '🟡 Not Set'}",
                 InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Re-Test", callback_data="adm:test"), InlineKeyboardButton("◀️ Back", callback_data="hub:adm")], [InlineKeyboardButton("🏠 Home", callback_data="hub:main")]]),
                 bot=bot, uid=uid,
             )
@@ -1191,7 +1234,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if data == "adm:cookies" and uid == OWNER_ID:
             PENDING_INPUT[uid] = {"action": "adm:cookies"}
-            await safe_edit(query.message, "🍪 Upload your <code>cookies.txt</code> file (stored safely in MongoDB):", cancel_kb(lang, "hub:adm"), bot=bot, uid=uid)
+            await safe_edit(query.message, "🍪 Upload your <code>cookies.txt</code> <b>FILE</b> (Note: Text paste mat karein kyunki 4096 char limit se kat jata hai):", cancel_kb(lang, "hub:adm"), bot=bot, uid=uid)
             return
 
         if data in ("adm:bc", "adm:coup", "adm:grant") and uid == OWNER_ID:
@@ -1416,17 +1459,24 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if state["action"] == "adm:cookies":
             if msg.document:
                 c_txt = (await (await msg.document.get_file()).download_as_bytearray()).decode("utf-8", errors="ignore")
-            elif "youtube.com" in txt or "Netscape" in txt:
-                c_txt = txt
             else:
-                await msg.reply_text("❌ Please upload a valid <code>cookies.txt</code> file.", parse_mode=ParseMode.HTML)
+                c_txt = txt
+            cleaned = eng.clean_and_validate_cookies(c_txt)
+            if not cleaned:
+                await msg.reply_text(
+                    "❌ <b>Cookies incomplete ya invalid format me hain!</b>\n"
+                    "(Telegram me text paste karne par 4096 character limit se aadha kat jata hai.)\n\n"
+                    "Kripya <code>cookies.txt</code> <b>FILE</b> upload karein ya Render ke <code>YT_COOKIES</code> me dalein.",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=cancel_kb(lang, "hub:adm"),
+                )
                 return
             with open(eng.COOKIES_PATH, "w", encoding="utf-8") as f:
-                f.write(c_txt)
+                f.write(cleaned)
             if await eng.ensure_db():
-                await eng.SETTINGS_COLL.replace_one({"_id": "yt_cookies"}, {"_id": "yt_cookies", "content": c_txt}, upsert=True)
+                await eng.SETTINGS_COLL.replace_one({"_id": "yt_cookies"}, {"_id": "yt_cookies", "content": cleaned}, upsert=True)
             PENDING_INPUT.pop(uid, None)
-            await msg.reply_text("✅ YouTube cookies saved permanently.", reply_markup=step_kb(lang, "hub:adm"))
+            await msg.reply_text("✅ <b>Valid Netscape YouTube Cookies Saved Permanently!</b>", parse_mode=ParseMode.HTML, reply_markup=step_kb(lang, "hub:adm"))
             return
 
         if state["action"] == "adm:bc":
@@ -1517,20 +1567,22 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not ok:
             await msg.reply_text(i18n.tr(lang, "no_credits"), parse_mode=ParseMode.HTML, reply_markup=step_kb(lang, "hub:dl", "hub:pro"))
             return
-        wm = await msg.reply_text("🔗 <b>Fetching file...</b>", parse_mode=ParseMode.HTML)
+        wm = await msg.reply_text("🔗 <b>Streaming file...</b>", parse_mode=ParseMode.HTML)
+        tmp_p = f"/tmp/dir_{uid}_{int(time.time())}"
         try:
-            async with ClientSession(timeout=ClientTimeout(total=45)) as sess:
-                async with sess.get(m.group(1)) as r:
-                    data = await r.read()
-                    if r.status != 200 or len(data) > 46 * 1024 * 1024:
-                        await safe_edit(wm, "❌ File unavailable or exceeds 46MB limit.", step_kb(lang, "hub:dl", "dl:dir"), bot=context.bot, uid=uid)
-                        return
-                    bio = BytesIO(data); bio.name = os.path.basename(m.group(1).split("?")[0])[:45] or "file.bin"
-                    await msg.reply_document(bio, caption=f"✅ @{BOT_USERNAME}", reply_markup=step_kb(lang, "hub:dl", "dl:dir"))
-                    await wm.delete()
-        except Exception as e:
-            await notify_owner_error(context.bot, uid, "Direct URL", str(e))
-            await safe_edit(wm, i18n.tr(lang, "err_friendly"), step_kb(lang, "hub:dl", "dl:dir"), bot=context.bot, uid=uid)
+            if await eng.stream_url_to_file(m.group(1), tmp_p, max_mb=28):
+                fname = os.path.basename(m.group(1).split("?")[0])[:45] or "file.bin"
+                with open(tmp_p, "rb") as f:
+                    await msg.reply_document(f, filename=fname, caption=f"✅ @{BOT_USERNAME}", reply_markup=step_kb(lang, "hub:dl", "dl:dir"))
+                await wm.delete()
+            else:
+                await safe_edit(wm, "📦 File is over 28MB or unavailable — tap below to download directly:", InlineKeyboardMarkup([[InlineKeyboardButton("📥 Direct Download", url=m.group(1))], [InlineKeyboardButton("◀️ Back", callback_data="hub:dl"), InlineKeyboardButton("🏠 Home", callback_data="hub:main")]]), bot=context.bot, uid=uid)
+        finally:
+            try:
+                os.remove(tmp_p)
+            except Exception:
+                pass
+            gc.collect()
         return
 
     if state and state["action"] in ("dl:vid", "dl:th") and txt:
