@@ -359,7 +359,6 @@ def is_supported_media_url(text: str) -> str | None:
 
 
 def build_ytdlp_low_ram_args(url: str, use_impersonate: bool = False) -> list[str]:
-    """Strict low-RAM flags so Render 512MB NEVER crashes."""
     args = [
         "--no-playlist", "--no-warnings", "--no-cache-dir",
         "--no-write-thumbnail", "--no-write-info-json",
@@ -377,7 +376,6 @@ def build_ytdlp_low_ram_args(url: str, use_impersonate: bool = False) -> list[st
 
 
 async def stream_url_to_file(url: str, out_path: str, max_mb: int = 28) -> bool:
-    """Streams directly to disk in 64KB chunks using <1MB RAM."""
     limit = max_mb * 1024 * 1024
     try:
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"}
@@ -401,7 +399,6 @@ async def stream_url_to_file(url: str, out_path: str, max_mb: int = 28) -> bool:
 
 
 async def fetch_youtube_invidious_fallback(url: str) -> dict | None:
-    """Zero-RAM public Invidious REST API backup for YouTube."""
     vid = extract_yt_id(url)
     if not vid:
         return None
@@ -433,16 +430,11 @@ async def fetch_youtube_invidious_fallback(url: str) -> dict | None:
 
 
 async def fetch_fast_social_api(url: str) -> dict | None:
-    """
-    Ultra-fast (<1s, ~2MB RAM) extractor for X, TikTok, Facebook, Instagram!
-    Never returns og:image thumbnails for Reel/Video links.
-    """
     low = url.lower()
     is_video_url = any(k in low for k in ("/reel", "/video", "/watch", "fb.watch", "tiktok.com", "/shorts", "/tv/"))
 
     try:
         async with ClientSession(timeout=ClientTimeout(total=10)) as sess:
-            # 1. X / Twitter
             m_tw = re.search(r"(?:x\.com|twitter\.com)/([^/]+)/status/(\d+)", url, re.IGNORECASE)
             if m_tw:
                 async with sess.get(f"https://api.fxtwitter.com/{m_tw.group(1)}/status/{m_tw.group(2)}") as r:
@@ -456,7 +448,6 @@ async def fetch_fast_social_api(url: str) -> dict | None:
                         if pics and not is_video_url:
                             return {"title": tw.get("text", "X Photo")[:75], "image_url": pics[0].get("url")}
 
-            # 2. TikTok (No Watermark)
             if "tiktok.com" in low:
                 async with sess.get(f"https://www.tikwm.com/api/?url={quote(url, safe='')}") as r:
                     if r.status == 200:
@@ -464,7 +455,6 @@ async def fetch_fast_social_api(url: str) -> dict | None:
                         if d.get("play"):
                             return {"title": d.get("title") or "TikTok Video", "video_url": d.get("hdplay") or d.get("play"), "audio_url": d.get("music") or "", "thumb": d.get("cover") or ""}
 
-            # 3. Facebook
             if any(k in low for k in ("facebook.com", "fb.watch", "fb.com")):
                 fb_headers = {
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
@@ -486,7 +476,6 @@ async def fetch_fast_social_api(url: str) -> dict | None:
                                 except Exception:
                                     pass
 
-            # 4. Instagram / Pinterest / Threads (ONLY video if reel/video URL!)
             if any(k in low for k in ("instagram.com", "instagr.am", "pinterest.com", "pin.it", "threads.")):
                 headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"}
                 async with sess.get(url, headers=headers, allow_redirects=True) as r:
@@ -506,17 +495,17 @@ async def fetch_fast_social_api(url: str) -> dict | None:
 
 
 async def inspect_youtube_qualities(url: str) -> tuple[dict | None, str]:
-    """Only called for YouTube links! Uses yt-dlp + Invidious fallback."""
     cmd = ["yt-dlp", "--dump-single-json"] + build_ytdlp_low_ram_args(url, False) + [url]
     proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, err = b"", b""
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=22)
     except asyncio.TimeoutError:
         proc.kill()
         out, err = b"", b"Timeout"
 
-    if proc.returncode == 0 and out:
-        try:
+    try:
+        if proc.returncode == 0 and out:
             info = json.loads(out.decode(errors="ignore"))
             height_map: dict[int, dict] = {}
             for f in (info.get("formats") or []):
@@ -541,12 +530,11 @@ async def inspect_youtube_qualities(url: str) -> tuple[dict | None, str]:
                 "dur": info.get("duration") or 0,
                 "choices": choices,
             }, "ok"
-        except Exception:
-            pass
+    except Exception:
+        pass
     finally:
         gc.collect()
 
-    # Zero-RAM Invidious Fallback
     inv = await fetch_youtube_invidious_fallback(url)
     if inv:
         return inv, "ok"
@@ -556,7 +544,6 @@ async def inspect_youtube_qualities(url: str) -> tuple[dict | None, str]:
 
 
 async def download_with_progress(url: str, height: int | None, is_mp3: bool, out_prefix: str, progress_cb=None) -> tuple[str | None, str]:
-    """Low-RAM yt-dlp downloader (max 28MB to prevent Render 512MB OOM)."""
     is_yt = is_youtube_url(url)
     attempts = [(False, None)] if is_yt else [(True, None), (False, "bv*+ba/b")]
     last_err = "Download failed"
