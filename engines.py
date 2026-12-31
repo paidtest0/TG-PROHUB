@@ -71,6 +71,41 @@ LAST_DL_TIME: dict[int, float] = {}
 STATS = {"downloads": 0, "cache_hits": 0, "ai_queries": 0, "files_done": 0}
 
 
+def clean_and_validate_cookies(raw: str) -> str | None:
+    """Repairs collapsed spaces/newlines and ensures strict Netscape format."""
+    if not raw:
+        return None
+    pat = re.compile(
+        r"([A-Za-z0-9._-]+\.[A-Za-z]{2,})\s+(TRUE|FALSE)\s+(/\S*)\s+(TRUE|FALSE)\s+(\d+)\s+([^\s]+)\s+([^\s]+)"
+    )
+    matches = pat.findall(raw.replace("\r\n", "\n"))
+    if len(matches) < 3:
+        return None
+    lines = ["# Netscape HTTP Cookie File", "# Repaired for yt-dlp", ""]
+    has_yt = False
+    for dom, flag, path, sec, exp, name, val in matches:
+        if "youtube.com" in dom or "google.com" in dom:
+            has_yt = True
+        lines.append(f"{dom}\t{flag}\t{path}\t{sec}\t{exp}\t{name}\t{val}")
+    if not has_yt:
+        return None
+    return "\n".join(lines) + "\n"
+
+
+def apply_cookies_safely(raw: str) -> bool:
+    cleaned = clean_and_validate_cookies(raw)
+    if cleaned:
+        with open(COOKIES_PATH, "w", encoding="utf-8") as f:
+            f.write(cleaned)
+        return True
+    if os.path.exists(COOKIES_PATH):
+        try:
+            os.remove(COOKIES_PATH)
+        except Exception:
+            pass
+    return False
+
+
 async def discover_ai_models():
     global ACTIVE_GEMINI_MODELS, ACTIVE_GROQ_MODELS, AI_DISCOVERED
     AI_DISCOVERED = True
@@ -127,8 +162,7 @@ async def discover_ai_models():
 async def init_db() -> bool:
     global CLIENT, DB, USERS_COLL, CACHE_COLL, SEO_COLL, CHANNELS_COLL, COUPONS_COLL, CLAIMS_COLL, SETTINGS_COLL, ESCROW_COLL, DB_LAST_ERROR
     if YT_COOKIES:
-        with open(COOKIES_PATH, "w", encoding="utf-8") as f:
-            f.write(YT_COOKIES)
+        apply_cookies_safely(YT_COOKIES)
 
     await discover_ai_models()
 
@@ -160,8 +194,10 @@ async def init_db() -> bool:
         if not YT_COOKIES:
             cdoc = await SETTINGS_COLL.find_one({"_id": "yt_cookies"})
             if cdoc and cdoc.get("content"):
-                with open(COOKIES_PATH, "w", encoding="utf-8") as f:
-                    f.write(cdoc["content"])
+                ok_c = apply_cookies_safely(cdoc["content"])
+                if not ok_c:
+                    await SETTINGS_COLL.delete_one({"_id": "yt_cookies"})
+                    logger.warning("Cleared corrupted yt_cookies from MongoDB.")
 
         DB_LAST_ERROR = ""
         logger.info("MongoDB Connected & Ping OK!")
@@ -264,7 +300,7 @@ async def consume_credit(user_id: int, owner_id: int, amount: int = 1) -> tuple[
     return True, u["credits"]
 
 
-# ================= COOLDOWN ENGINE (60s FREE / 20s PRO / 0s OWNER) =================
+# ================= COOLDOWN ENGINE =================
 
 def check_dl_cooldown(user_id: int, is_pro_user: bool, owner_id: int) -> int:
     if user_id == owner_id:
@@ -318,9 +354,10 @@ def is_supported_media_url(text: str) -> str | None:
 
 def build_ytdlp_base_args(url: str, use_impersonate: bool = False) -> list[str]:
     args = ["--no-playlist", "--no-warnings", "--socket-timeout", "15", "--geo-bypass"]
-    if os.path.exists(COOKIES_PATH):
-        args.extend(["--cookies", COOKIES_PATH])
-    elif "youtube.com" in url.lower() or "youtu.be" in url.lower():
+    is_yt = "youtube.com" in url.lower() or "youtu.be" in url.lower()
+    if is_yt:
+        if os.path.exists(COOKIES_PATH):
+            args.extend(["--cookies", COOKIES_PATH])
         args.extend(["--remote-components", "ejs:github"])
     if use_impersonate:
         args.extend(["--impersonate", "chrome"])
@@ -328,13 +365,9 @@ def build_ytdlp_base_args(url: str, use_impersonate: bool = False) -> list[str]:
 
 
 async def fetch_fallback_direct_media(url: str) -> dict | None:
-    """
-    Zero-Error Public Extractor Fallback for X/Twitter, TikTok, Facebook, Instagram, and Pinterest!
-    """
     low = url.lower()
     try:
         async with ClientSession(timeout=ClientTimeout(total=12)) as sess:
-            # 1. X / Twitter via fxtwitter API
             m_tw = re.search(r"(?:x\.com|twitter\.com)/([^/]+)/status/(\d+)", url, re.IGNORECASE)
             if m_tw:
                 api_u = f"https://api.fxtwitter.com/{m_tw.group(1)}/status/{m_tw.group(2)}"
@@ -350,7 +383,6 @@ async def fetch_fallback_direct_media(url: str) -> dict | None:
                         if pics:
                             return {"title": tw.get("text", "X Photo")[:75], "image_url": pics[0].get("url")}
 
-            # 2. TikTok via tikwm API (No Watermark HD!)
             if "tiktok.com" in low:
                 async with sess.get(f"https://www.tikwm.com/api/?url={quote(url, safe='')}") as r:
                     if r.status == 200:
@@ -359,7 +391,6 @@ async def fetch_fallback_direct_media(url: str) -> dict | None:
                         if d.get("play"):
                             return {"title": d.get("title") or "TikTok Video", "video_url": d.get("hdplay") or d.get("play"), "audio_url": d.get("music") or "", "thumb": d.get("cover") or ""}
 
-            # 3. Facebook Direct HD/SD Extractor
             if any(k in low for k in ("facebook.com", "fb.watch", "fb.com")):
                 fb_headers = {
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -386,11 +417,8 @@ async def fetch_fallback_direct_media(url: str) -> dict | None:
                         if mv:
                             return {"title": fb_title, "video_url": html.unescape(mv.group(1)), "thumb": ""}
 
-            # 4. Instagram / Pinterest / Threads mobile OG fallback
             if any(k in low for k in ("instagram.com", "instagr.am", "pinterest.com", "pin.it", "threads.")):
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-                }
+                headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"}
                 async with sess.get(url, headers=headers, allow_redirects=True) as r:
                     if r.status == 200:
                         html_body = await r.text(errors="ignore")
@@ -464,13 +492,9 @@ async def inspect_available_qualities(url: str) -> tuple[dict | None, str]:
 
 
 async def download_with_progress(url: str, height: int | None, is_mp3: bool, out_prefix: str, progress_cb=None) -> tuple[str | None, str]:
-    """
-    Uses bv* + filesize?< (properly handles formats with unknown filesize on Facebook/Insta/X!)
-    and streams live percentage/speed/ETA updates.
-    """
     attempts = [
-        (False, None),       # Attempt 1: requested height with bv* + filesize?<
-        (True, "bv*+ba/b"),  # Attempt 2: chrome impersonate + flexible best combined fallback
+        (False, None),
+        (True, "bv*+ba/b"),
     ]
     last_err = "Download failed"
 
@@ -541,9 +565,10 @@ async def search_music_tracks(query_str: str) -> list[dict]:
         else [f"scsearch5:{query_str}", f"ytsearch5:{query_str}"]
     )
     for target in search_targets:
-        cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", "--socket-timeout", "12", target]
-        if os.path.exists(COOKIES_PATH):
-            cmd.insert(1, "--cookies"); cmd.insert(2, COOKIES_PATH)
+        cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", "--socket-timeout", "12"]
+        if target.startswith("ytsearch") and os.path.exists(COOKIES_PATH):
+            cmd.extend(["--cookies", COOKIES_PATH])
+        cmd.append(target)
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=18)
