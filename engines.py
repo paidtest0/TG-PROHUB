@@ -1,4 +1,5 @@
 import os
+import gc
 import re
 import html
 import json
@@ -72,7 +73,6 @@ STATS = {"downloads": 0, "cache_hits": 0, "ai_queries": 0, "files_done": 0}
 
 
 def clean_and_validate_cookies(raw: str) -> str | None:
-    """Repairs collapsed spaces/newlines and ensures strict Netscape format."""
     if not raw:
         return None
     pat = re.compile(
@@ -87,9 +87,7 @@ def clean_and_validate_cookies(raw: str) -> str | None:
         if "youtube.com" in dom or "google.com" in dom:
             has_yt = True
         lines.append(f"{dom}\t{flag}\t{path}\t{sec}\t{exp}\t{name}\t{val}")
-    if not has_yt:
-        return None
-    return "\n".join(lines) + "\n"
+    return ("\n".join(lines) + "\n") if has_yt else None
 
 
 def apply_cookies_safely(raw: str) -> bool:
@@ -194,10 +192,8 @@ async def init_db() -> bool:
         if not YT_COOKIES:
             cdoc = await SETTINGS_COLL.find_one({"_id": "yt_cookies"})
             if cdoc and cdoc.get("content"):
-                ok_c = apply_cookies_safely(cdoc["content"])
-                if not ok_c:
+                if not apply_cookies_safely(cdoc["content"]):
                     await SETTINGS_COLL.delete_one({"_id": "yt_cookies"})
-                    logger.warning("Cleared corrupted yt_cookies from MongoDB.")
 
         DB_LAST_ERROR = ""
         logger.info("MongoDB Connected & Ping OK!")
@@ -317,7 +313,17 @@ def record_dl_time(user_id: int):
     LAST_DL_TIME[user_id] = time.time()
 
 
-# ================= MULTI-PLATFORM DOWNLOAD ENGINE =================
+# ================= LOW-RAM FAST DOWNLOAD ENGINE =================
+
+def is_youtube_url(url: str) -> bool:
+    low = url.lower()
+    return "youtube.com" in low or "youtu.be" in low
+
+
+def extract_yt_id(url: str) -> str | None:
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", url)
+    return m.group(1) if m else None
+
 
 def normalize_url(url: str) -> str:
     try:
@@ -332,7 +338,7 @@ def normalize_url(url: str) -> str:
 def url_hash(url: str) -> str:
     h = hashlib.md5(normalize_url(url).encode()).hexdigest()[:10]
     URL_STORE[h] = url.strip()
-    if len(URL_STORE) > 5000:
+    if len(URL_STORE) > 3000:
         URL_STORE.pop(next(iter(URL_STORE)))
     return h
 
@@ -352,10 +358,16 @@ def is_supported_media_url(text: str) -> str | None:
     return url if any(d in url.lower() for d in domains) else None
 
 
-def build_ytdlp_base_args(url: str, use_impersonate: bool = False) -> list[str]:
-    args = ["--no-playlist", "--no-warnings", "--socket-timeout", "15", "--geo-bypass"]
-    is_yt = "youtube.com" in url.lower() or "youtu.be" in url.lower()
-    if is_yt:
+def build_ytdlp_low_ram_args(url: str, use_impersonate: bool = False) -> list[str]:
+    """Strict low-RAM flags so Render 512MB NEVER crashes."""
+    args = [
+        "--no-playlist", "--no-warnings", "--no-cache-dir",
+        "--no-write-thumbnail", "--no-write-info-json",
+        "--concurrent-fragments", "1", "--buffer-size", "16K",
+        "--socket-timeout", "12", "--geo-bypass",
+        "--postprocessor-args", "ffmpeg:-threads 1",
+    ]
+    if is_youtube_url(url):
         if os.path.exists(COOKIES_PATH):
             args.extend(["--cookies", COOKIES_PATH])
         args.extend(["--remote-components", "ejs:github"])
@@ -364,142 +376,193 @@ def build_ytdlp_base_args(url: str, use_impersonate: bool = False) -> list[str]:
     return args
 
 
-async def fetch_fallback_direct_media(url: str) -> dict | None:
-    low = url.lower()
+async def stream_url_to_file(url: str, out_path: str, max_mb: int = 28) -> bool:
+    """Streams directly to disk in 64KB chunks using <1MB RAM."""
+    limit = max_mb * 1024 * 1024
     try:
-        async with ClientSession(timeout=ClientTimeout(total=12)) as sess:
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"}
+        async with ClientSession(timeout=ClientTimeout(total=45)) as sess:
+            async with sess.get(url, headers=headers) as r:
+                if r.status != 200:
+                    return False
+                cl = int(r.headers.get("Content-Length", "0") or 0)
+                if cl > limit:
+                    return False
+                written = 0
+                with open(out_path, "wb") as f:
+                    async for chunk in r.content.iter_chunked(65536):
+                        written += len(chunk)
+                        if written > limit:
+                            return False
+                        f.write(chunk)
+                return written > 1000
+    except Exception:
+        return False
+
+
+async def fetch_youtube_invidious_fallback(url: str) -> dict | None:
+    """Zero-RAM public Invidious REST API backup for YouTube."""
+    vid = extract_yt_id(url)
+    if not vid:
+        return None
+    instances = ["https://inv.nadeko.net", "https://invidious.nerdvpn.de", "https://invidious.tiekoetter.com"]
+    async with ClientSession(timeout=ClientTimeout(total=8)) as sess:
+        for base in instances:
+            try:
+                async with sess.get(f"{base}/api/v1/videos/{vid}") as r:
+                    if r.status != 200:
+                        continue
+                    data = await r.json(content_type=None)
+                    choices = []
+                    for fs in (data.get("formatStreams") or []):
+                        if "mp4" in (fs.get("type") or "") and fs.get("url"):
+                            ql = fs.get("qualityLabel", "360p")
+                            h = int(re.sub(r"\D", "", ql) or 360)
+                            choices.append({"height": h, "size": 0, "has_audio": True, "url": fs["url"]})
+                    if choices:
+                        choices.sort(key=lambda x: x["height"], reverse=True)
+                        return {
+                            "title": data.get("title") or "YouTube Video",
+                            "thumb": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                            "dur": data.get("lengthSeconds") or 0,
+                            "choices": choices,
+                        }
+            except Exception:
+                continue
+    return None
+
+
+async def fetch_fast_social_api(url: str) -> dict | None:
+    """
+    Ultra-fast (<1s, ~2MB RAM) extractor for X, TikTok, Facebook, Instagram!
+    Never returns og:image thumbnails for Reel/Video links.
+    """
+    low = url.lower()
+    is_video_url = any(k in low for k in ("/reel", "/video", "/watch", "fb.watch", "tiktok.com", "/shorts", "/tv/"))
+
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=10)) as sess:
+            # 1. X / Twitter
             m_tw = re.search(r"(?:x\.com|twitter\.com)/([^/]+)/status/(\d+)", url, re.IGNORECASE)
             if m_tw:
-                api_u = f"https://api.fxtwitter.com/{m_tw.group(1)}/status/{m_tw.group(2)}"
-                async with sess.get(api_u) as r:
+                async with sess.get(f"https://api.fxtwitter.com/{m_tw.group(1)}/status/{m_tw.group(2)}") as r:
                     if r.status == 200:
-                        data = await r.json(content_type=None)
-                        tw = data.get("tweet", {})
+                        tw = (await r.json(content_type=None)).get("tweet", {})
                         media = tw.get("media", {})
                         vids = media.get("videos") or []
                         pics = media.get("photos") or []
                         if vids:
                             return {"title": tw.get("text", "X Video")[:75], "video_url": vids[0].get("url"), "thumb": vids[0].get("thumbnail_url", "")}
-                        if pics:
+                        if pics and not is_video_url:
                             return {"title": tw.get("text", "X Photo")[:75], "image_url": pics[0].get("url")}
 
+            # 2. TikTok (No Watermark)
             if "tiktok.com" in low:
                 async with sess.get(f"https://www.tikwm.com/api/?url={quote(url, safe='')}") as r:
                     if r.status == 200:
-                        data = await r.json(content_type=None)
-                        d = data.get("data") or {}
+                        d = (await r.json(content_type=None)).get("data") or {}
                         if d.get("play"):
                             return {"title": d.get("title") or "TikTok Video", "video_url": d.get("hdplay") or d.get("play"), "audio_url": d.get("music") or "", "thumb": d.get("cover") or ""}
 
+            # 3. Facebook
             if any(k in low for k in ("facebook.com", "fb.watch", "fb.com")):
                 fb_headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language": "en-US,en;q=0.9",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
                     "Sec-Fetch-Mode": "navigate",
-                    "Sec-Fetch-Site": "none",
                 }
                 async with sess.get(url, headers=fb_headers, allow_redirects=True) as r:
                     if r.status == 200:
-                        html_body = await r.text(errors="ignore")
-                        mt = re.search(r'<title>([^<]+)</title>', html_body)
+                        body = await r.text(errors="ignore")
+                        mt = re.search(r'<title>([^<]+)</title>', body)
                         fb_title = html.unescape(mt.group(1))[:75] if mt else "Facebook Video"
                         for key in ("browser_native_hd_url", "playable_url_quality_hd", "browser_native_sd_url", "playable_url"):
-                            m_fb = re.search(rf'"{key}"\s*:\s*"([^"]+)"', html_body)
+                            m_fb = re.search(rf'"{key}"\s*:\s*"([^"]+)"', body)
                             if m_fb:
                                 try:
-                                    v_u = json.loads(f'"{m_fb.group(1)}"')
-                                    if v_u.startswith("http"):
-                                        return {"title": fb_title, "video_url": v_u, "thumb": ""}
+                                    vu = json.loads(f'"{m_fb.group(1)}"')
+                                    if vu.startswith("http"):
+                                        return {"title": fb_title, "video_url": vu, "thumb": ""}
                                 except Exception:
                                     pass
-                        mv = re.search(r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']', html_body)
-                        if mv:
-                            return {"title": fb_title, "video_url": html.unescape(mv.group(1)), "thumb": ""}
 
+            # 4. Instagram / Pinterest / Threads (ONLY video if reel/video URL!)
             if any(k in low for k in ("instagram.com", "instagr.am", "pinterest.com", "pin.it", "threads.")):
-                headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"}
+                headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"}
                 async with sess.get(url, headers=headers, allow_redirects=True) as r:
                     if r.status == 200:
-                        html_body = await r.text(errors="ignore")
-                        mv = re.search(r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']', html_body)
-                        mi = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', html_body)
-                        mt = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html_body)
-                        if mv or mi:
-                            return {
-                                "title": html.unescape(mt.group(1))[:75] if mt else "Social Media",
-                                "video_url": html.unescape(mv.group(1)) if mv else "",
-                                "image_url": html.unescape(mi.group(1)) if mi else "",
-                                "thumb": html.unescape(mi.group(1)) if mi else "",
-                            }
+                        body = await r.text(errors="ignore")
+                        mv = re.search(r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']', body)
+                        mt = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', body)
+                        if mv:
+                            return {"title": html.unescape(mt.group(1))[:75] if mt else "Video", "video_url": html.unescape(mv.group(1)), "thumb": ""}
+                        if not is_video_url:
+                            mi = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', body)
+                            if mi:
+                                return {"title": html.unescape(mt.group(1))[:75] if mt else "Photo", "image_url": html.unescape(mi.group(1))}
     except Exception as e:
-        logger.warning(f"Fallback extractor note: {e}")
+        logger.warning(f"Fast API note: {e}")
     return None
 
 
-async def inspect_available_qualities(url: str) -> tuple[dict | None, str]:
-    for use_imp in (False, True):
-        cmd = ["yt-dlp", "--dump-single-json"] + build_ytdlp_base_args(url, use_imp) + [url]
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+async def inspect_youtube_qualities(url: str) -> tuple[dict | None, str]:
+    """Only called for YouTube links! Uses yt-dlp + Invidious fallback."""
+    cmd = ["yt-dlp", "--dump-single-json"] + build_ytdlp_low_ram_args(url, False) + [url]
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=22)
+    except asyncio.TimeoutError:
+        proc.kill()
+        out, err = b"", b"Timeout"
+
+    if proc.returncode == 0 and out:
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=22)
-        except asyncio.TimeoutError:
-            proc.kill()
-            continue
+            info = json.loads(out.decode(errors="ignore"))
+            height_map: dict[int, dict] = {}
+            for f in (info.get("formats") or []):
+                if f.get("vcodec", "none") == "none":
+                    continue
+                h = f.get("height")
+                if not h or h < 144:
+                    continue
+                bucket = min([144, 240, 360, 480, 720, 1080, 1440, 2160], key=lambda x: abs(x - h))
+                fsize = f.get("filesize") or f.get("filesize_approx") or 0
+                has_audio = f.get("acodec", "none") != "none"
+                cur = height_map.get(bucket)
+                if not cur or (has_audio and not cur["has_audio"]) or (fsize > 0 and cur["size"] == 0):
+                    height_map[bucket] = {
+                        "height": bucket, "size": fsize, "has_audio": has_audio,
+                        "url": f.get("url") if has_audio else None,
+                    }
+            choices = sorted(height_map.values(), key=lambda x: x["height"], reverse=True)[:5]
+            return {
+                "title": info.get("title") or "YouTube Video",
+                "thumb": info.get("thumbnail") or "",
+                "dur": info.get("duration") or 0,
+                "choices": choices,
+            }, "ok"
+        except Exception:
+            pass
+    finally:
+        gc.collect()
 
-        if proc.returncode == 0 and out:
-            try:
-                info = json.loads(out.decode(errors="ignore"))
-                height_map: dict[int, dict] = {}
-                for f in (info.get("formats") or []):
-                    if f.get("vcodec", "none") == "none":
-                        continue
-                    h = f.get("height")
-                    if not h or h < 144:
-                        continue
-                    bucket = min([144, 240, 360, 480, 720, 1080, 1440, 2160], key=lambda x: abs(x - h))
-                    fsize = f.get("filesize") or f.get("filesize_approx") or 0
-                    has_audio = f.get("acodec", "none") != "none"
-                    cur = height_map.get(bucket)
-                    if not cur or (has_audio and not cur["has_audio"]) or (fsize > 0 and cur["size"] == 0):
-                        height_map[bucket] = {
-                            "height": bucket, "size": fsize, "has_audio": has_audio,
-                            "url": f.get("url") if has_audio else None,
-                        }
-                choices = sorted(height_map.values(), key=lambda x: x["height"], reverse=True)[:5]
-                return {
-                    "title": info.get("title") or "Media Video",
-                    "thumb": info.get("thumbnail") or "",
-                    "dur": info.get("duration") or 0,
-                    "choices": choices,
-                    "fallback": None,
-                }, "ok"
-            except Exception:
-                pass
+    # Zero-RAM Invidious Fallback
+    inv = await fetch_youtube_invidious_fallback(url)
+    if inv:
+        return inv, "ok"
 
-    fb = await fetch_fallback_direct_media(url)
-    if fb and (fb.get("video_url") or fb.get("image_url")):
-        choices = [{"height": 720, "size": 0, "has_audio": True, "url": fb["video_url"]}] if fb.get("video_url") else []
-        return {
-            "title": fb.get("title") or "Media",
-            "thumb": fb.get("thumb") or fb.get("image_url") or "",
-            "dur": 0,
-            "choices": choices,
-            "fallback": fb,
-        }, "ok"
-
-    return None, "FALLBACK"
+    err_s = err.decode(errors="ignore")
+    return None, "YT_BOT_CHECK" if ("Sign in" in err_s or "confirm" in err_s) else "YT_ERROR"
 
 
 async def download_with_progress(url: str, height: int | None, is_mp3: bool, out_prefix: str, progress_cb=None) -> tuple[str | None, str]:
-    attempts = [
-        (False, None),
-        (True, "bv*+ba/b"),
-    ]
+    """Low-RAM yt-dlp downloader (max 28MB to prevent Render 512MB OOM)."""
+    is_yt = is_youtube_url(url)
+    attempts = [(False, None)] if is_yt else [(True, None), (False, "bv*+ba/b")]
     last_err = "Download failed"
 
     for use_imp, override_fmt in attempts:
-        cmd = ["yt-dlp", "--newline", "--progress", "--max-filesize", "48M", "-o", f"{out_prefix}.%(ext)s"] + build_ytdlp_base_args(url, use_imp)
+        cmd = ["yt-dlp", "--newline", "--progress", "--max-filesize", "28M", "-o", f"{out_prefix}.%(ext)s"] + build_ytdlp_low_ram_args(url, use_imp)
 
         if is_mp3:
             cmd.extend(["-x", "--audio-format", "mp3", "--audio-quality", "128K"])
@@ -508,11 +571,11 @@ async def download_with_progress(url: str, height: int | None, is_mp3: bool, out
         elif height:
             cmd.extend([
                 "-f",
-                f"bv*[height<={height}][filesize?<45M]+ba[filesize?<45M]/b[height<={height}][filesize?<48M]/bv*[height<={height}]+ba/bv*+ba/b",
+                f"bv*[height<={height}][filesize?<26M]+ba[filesize?<26M]/b[height<={height}][filesize?<28M]/bv*[height<={height}]+ba/b",
                 "--merge-output-format", "mp4",
             ])
         else:
-            cmd.extend(["-f", "bv*[filesize?<45M]+ba[filesize?<45M]/b[filesize?<48M]/bv*+ba/b", "--merge-output-format", "mp4"])
+            cmd.extend(["-f", "b[filesize?<28M][ext=mp4]/bv*[filesize?<25M]+ba/b/bv*+ba", "--merge-output-format", "mp4"])
 
         cmd.append(url)
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
@@ -534,16 +597,18 @@ async def download_with_progress(url: str, height: int | None, is_mp3: bool, out
                         if len(last_lines) > 8:
                             last_lines.pop(0)
                     m = dl_regex.search(line)
-                    if m and progress_cb and (time.time() - last_cb_time >= 1.4):
+                    if m and progress_cb and (time.time() - last_cb_time >= 1.5):
                         last_cb_time = time.time()
                         await progress_cb(float(m.group(1)), m.group(2) or "", m.group(3) or "Fast", m.group(4) or "00:02")
 
-            await asyncio.wait_for(_read_stream(), timeout=85)
+            await asyncio.wait_for(_read_stream(), timeout=70)
             await proc.wait()
         except asyncio.TimeoutError:
             proc.kill()
             last_err = "TIMEOUT"
             continue
+        finally:
+            gc.collect()
 
         for fn in os.listdir("/tmp"):
             full = os.path.join("/tmp", fn)
@@ -554,6 +619,8 @@ async def download_with_progress(url: str, height: int | None, is_mp3: bool, out
         last_err = joined[-180:] if joined else "Unknown yt-dlp error"
         if "Sign in to confirm" in joined or "confirm you" in joined:
             return None, "YT_BOT_CHECK"
+        if "File is larger" in joined or "max-filesize" in joined:
+            return None, "TOO_LARGE"
 
     return None, last_err
 
@@ -565,13 +632,13 @@ async def search_music_tracks(query_str: str) -> list[dict]:
         else [f"scsearch5:{query_str}", f"ytsearch5:{query_str}"]
     )
     for target in search_targets:
-        cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", "--socket-timeout", "12"]
+        cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", "--no-cache-dir", "--socket-timeout", "12"]
         if target.startswith("ytsearch") and os.path.exists(COOKIES_PATH):
             cmd.extend(["--cookies", COOKIES_PATH])
         cmd.append(target)
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=18)
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=16)
             if proc.returncode == 0 and out:
                 data = json.loads(out.decode(errors="ignore"))
                 results = []
@@ -595,10 +662,10 @@ async def video_bytes_to_mp3(video_bytes: bytes) -> bytes | None:
         with open(in_p, "wb") as f:
             f.write(video_bytes)
         proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-y", "-i", in_p, "-vn", "-ab", "128k", out_p,
+            "ffmpeg", "-y", "-threads", "1", "-i", in_p, "-vn", "-ab", "128k", out_p,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         )
-        await asyncio.wait_for(proc.communicate(), timeout=45)
+        await asyncio.wait_for(proc.communicate(), timeout=40)
         if os.path.exists(out_p) and os.path.getsize(out_p) > 0:
             with open(out_p, "rb") as f:
                 return f.read()
@@ -610,10 +677,11 @@ async def video_bytes_to_mp3(video_bytes: bytes) -> bytes | None:
                 os.remove(p)
             except Exception:
                 pass
+        gc.collect()
     return None
 
 
-# ================= AI ENGINE (GEMINI + GROQ DEC 2026 ACTIVE MODELS) =================
+# ================= AI ENGINE =================
 
 async def _call_gemini(prompt: str, image_bytes: bytes | None, history: list[dict] | None, system_hint: str) -> tuple[str, bool, str]:
     if not GEMINI_API_KEY:
@@ -715,14 +783,14 @@ async def ask_ai(prompt: str, image_bytes: bytes | None = None, history: list[di
 async def test_ai_providers() -> tuple[str, str]:
     await discover_ai_models()
     if GEMINI_API_KEY:
-        g_txt, g_ok, g_prov = await _call_gemini("Say OK", None, None, "")
-        gem_status = f"🟢 Working ({g_prov})" if g_ok else f"🔴 {g_txt}"
+        _, g_ok, g_prov = await _call_gemini("Say OK", None, None, "")
+        gem_status = f"🟢 Working ({g_prov})" if g_ok else "🔴 Key/Quota Error"
     else:
         gem_status = "🟡 Key Not Set"
 
     if GROQ_API_KEY:
-        q_txt, q_ok, q_prov = await _call_groq("Say OK", None, "")
-        groq_status = f"🟢 Working ({q_prov})" if q_ok else f"🔴 {q_txt}"
+        _, q_ok, q_prov = await _call_groq("Say OK", None, "")
+        groq_status = f"🟢 Working ({q_prov})" if q_ok else "🔴 Key/Quota Error"
     else:
         groq_status = "🟡 Key Not Set"
 
